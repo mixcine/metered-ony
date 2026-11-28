@@ -1,11 +1,21 @@
 
-const METERED_DOMAIN = "onybye.metered.live";
+const CONFIG = {
+  APP_ID: "6b015da2344deb23880707ae",
+  DOMAIN: "onybye.metered.live",
+
+  TURN_SECRET_KEY: "4PtKDYT3ZR5iNuaUeQqtWbEkRxOY-_UXe7cZJty-SaDP5_31",
+
+  API_KEY: "8b96a0c4c2fd88301783c551a5130a4c7824",
+
+  KEY_ID: "sk_id_7857c682988c0e25b8c57c79d4773aac",
+
+  TURN_USERNAME: "4403ddf2b9dcc48f918e5804",
+  TURN_PASSWORD: "3XidVPUFSG5DU/rf"
+};
 
 export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-
-    const corsHeaders = {
+  async fetch(request) {
+    const cors = {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type",
@@ -15,94 +25,90 @@ export default {
     if (request.method === "OPTIONS") {
       return new Response(null, {
         status: 204,
-        headers: corsHeaders
+        headers: cors
       });
     }
 
-    if (url.pathname === "/" || url.pathname === "/api/usage") {
-      if (request.method !== "GET") {
-        return Response.json(
-          { error: "Método não permitido" },
-          { status: 405, headers: corsHeaders }
-        );
-      }
+    const url = new URL(request.url);
 
-      if (!env.METERED_SECRET_KEY) {
-        return Response.json(
-          { error: "Configure METERED_SECRET_KEY na Cloudflare" },
-          { status: 500, headers: corsHeaders }
-        );
-      }
-
-      try {
-        const apiUrl = new URL(
-          `https://${METERED_DOMAIN}/api/v1/turn/current_usage`
-        );
-
-        apiUrl.searchParams.set(
-          "secretKey",
-          env.METERED_SECRET_KEY
-        );
-
-        const response = await fetch(apiUrl.toString(), {
-          method: "GET",
-          headers: {
-            "Accept": "application/json"
-          }
-        });
-
-        const raw = await response.text();
-
-        let data;
-        try {
-          data = JSON.parse(raw);
-        } catch {
-          return Response.json(
-            {
-              error: "A Metered retornou uma resposta inválida",
-              status: response.status
-            },
-            { status: 502, headers: corsHeaders }
-          );
-        }
-
-        if (!response.ok) {
-          return Response.json(
-            {
-              error: "Erro na API Metered",
-              status: response.status,
-              details: data
-            },
-            { status: 502, headers: corsHeaders }
-          );
-        }
-
-        return Response.json(
-          {
-            success: true,
-            domain: METERED_DOMAIN,
-            quotaInGB: data.quotaInGB,
-            usageInGB: data.usageInGB,
-            overageInGB: data.overageInGB,
-            updatedAt: new Date().toISOString()
-          },
-          { headers: corsHeaders }
-        );
-
-      } catch (error) {
-        return Response.json(
-          {
-            error: "Falha ao consultar consumo",
-            details: error.message
-          },
-          { status: 500, headers: corsHeaders }
-        );
-      }
+    if (url.pathname !== "/" && url.pathname !== "/api/usage") {
+      return Response.json(
+        { error: "Rota não encontrada" },
+        { status: 404, headers: cors }
+      );
     }
 
-    return Response.json(
-      { error: "Rota não encontrada" },
-      { status: 404, headers: corsHeaders }
-    );
+    if (request.method !== "GET") {
+      return Response.json(
+        { error: "Método não permitido" },
+        { status: 405, headers: cors }
+      );
+    }
+
+    try {
+      const apiUrl = new URL(
+        `https://${CONFIG.DOMAIN}/api/v1/turn/current_usage`
+      );
+
+      apiUrl.searchParams.set(
+        "secretKey",
+        CONFIG.TURN_SECRET_KEY
+      );
+
+      const response = await fetch(apiUrl.toString(), {
+        headers: { Accept: "application/json" }
+      });
+
+      const raw = await response.text();
+
+      let data;
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        return Response.json(
+          {
+            error: "Resposta inválida da Metered",
+            httpStatus: response.status,
+            response: raw.slice(0, 300)
+          },
+          { status: 502, headers: cors }
+        );
+      }
+
+      if (!response.ok) {
+        return Response.json(
+          {
+            error: "Erro na API Metered",
+            details: data,
+            httpStatus: response.status
+          },
+          { status: 502, headers: cors }
+        );
+      }
+
+      return Response.json({
+        success: true,
+        appId: CONFIG.APP_ID,
+        domain: CONFIG.DOMAIN,
+        quotaInGB: data.quotaInGB,
+        usageInGB: data.usageInGB,
+        overageInGB: data.overageInGB,
+        updatedAt: new Date().toISOString()
+      }, {
+        headers: {
+          ...cors,
+          "Cache-Control": "no-store"
+        }
+      });
+
+    } catch (error) {
+      return Response.json(
+        {
+          error: "Falha ao consultar Metered",
+          details: error.message
+        },
+        { status: 500, headers: cors }
+      );
+    }
   }
 };
