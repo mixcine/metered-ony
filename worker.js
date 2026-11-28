@@ -12,7 +12,7 @@ export default {
   async fetch(request) {
     const cors = {
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, OPTIONS",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type",
       "Content-Type": "application/json; charset=utf-8"
     };
@@ -22,16 +22,10 @@ export default {
     }
 
     const url = new URL(request.url);
+    const apiBase = `https://${CONFIG.DOMAIN}/api/v1`;
 
-    if (request.method !== "GET") {
-      return Response.json(
-        { error: "Método não permitido" },
-        { status: 405, headers: cors }
-      );
-    }
-
-    // Rota para retornar configuração ICE/TURN para teste de conectividade
-    if (url.pathname === "/api/ice") {
+    // Configuração ICE / TURN para o cliente WebRTC
+    if (request.method === "GET" && url.pathname === "/api/ice") {
       return Response.json(
         {
           success: true,
@@ -59,29 +53,21 @@ export default {
             }
           ]
         },
-        {
-          headers: {
-            ...cors,
-            "Cache-Control": "no-store"
-          }
-        }
+        { headers: { ...cors, "Cache-Control": "no-store" } }
       );
     }
 
-    // Rota principal de uso TURN
-    if (url.pathname === "/" || url.pathname === "/api/usage") {
+    // Uso TURN atual
+    if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/api/usage")) {
       try {
-        const apiUrl = new URL(`https://${CONFIG.DOMAIN}/api/v1/turn/current_usage`);
+        const apiUrl = new URL(`${apiBase}/turn/current_usage`);
         apiUrl.searchParams.set("secretKey", CONFIG.TURN_SECRET_KEY);
         apiUrl.searchParams.set("_ts", Date.now().toString());
 
         const response = await fetch(apiUrl.toString(), {
           method: "GET",
           cache: "no-store",
-          headers: {
-            Accept: "application/json",
-            "Cache-Control": "no-cache"
-          }
+          headers: { Accept: "application/json", "Cache-Control": "no-cache" }
         });
 
         const raw = await response.text();
@@ -90,22 +76,14 @@ export default {
           data = JSON.parse(raw);
         } catch {
           return Response.json(
-            {
-              error: "Resposta inválida da Metered",
-              httpStatus: response.status,
-              response: raw.slice(0, 300)
-            },
+            { error: "Resposta inválida da Metered", httpStatus: response.status, response: raw.slice(0, 300) },
             { status: 502, headers: cors }
           );
         }
 
         if (!response.ok) {
           return Response.json(
-            {
-              error: "Erro na API Metered",
-              details: data,
-              httpStatus: response.status
-            },
+            { error: "Erro na API Metered", details: data, httpStatus: response.status },
             { status: 502, headers: cors }
           );
         }
@@ -127,12 +105,7 @@ export default {
             rawApi: data,
             updatedAt: new Date().toISOString()
           },
-          {
-            headers: {
-              ...cors,
-              "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"
-            }
-          }
+          { headers: { ...cors, "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0" } }
         );
       } catch (error) {
         return Response.json(
@@ -142,9 +115,67 @@ export default {
       }
     }
 
-    return Response.json(
-      { error: "Rota não encontrada" },
-      { status: 404, headers: cors }
-    );
+    // Listar salas do Video SDK
+    if (request.method === "GET" && url.pathname === "/api/rooms") {
+      try {
+        const res = await fetch(
+          `${apiBase}/rooms?secretKey=${encodeURIComponent(CONFIG.TURN_SECRET_KEY)}`,
+          { headers: { Accept: "application/json" } }
+        );
+        const data = await res.json();
+        return Response.json(data, { status: res.status, headers: cors });
+      } catch (error) {
+        return Response.json({ error: error.message }, { status: 500, headers: cors });
+      }
+    }
+
+    // Criar sala do Video SDK
+    if (request.method === "POST" && url.pathname === "/api/rooms") {
+      try {
+        const body = await request.json();
+        const res = await fetch(
+          `${apiBase}/room?secretKey=${encodeURIComponent(CONFIG.TURN_SECRET_KEY)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({
+              roomName: body.roomName || `sala-${Date.now().toString(36)}`,
+              privacy: body.privacy === "private" ? "private" : "public",
+              enableChat: body.enableChat ?? true,
+              enableRecording: body.enableRecording ?? false
+            })
+          }
+        );
+        const data = await res.json();
+        return Response.json(data, { status: res.status, headers: cors });
+      } catch (error) {
+        return Response.json({ error: error.message }, { status: 500, headers: cors });
+      }
+    }
+
+    // Gerar token de acesso para sala privada / identidade
+    if (request.method === "POST" && url.pathname === "/api/token") {
+      try {
+        const body = await request.json();
+        const res = await fetch(
+          `${apiBase}/token?secretKey=${encodeURIComponent(CONFIG.TURN_SECRET_KEY)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({
+              roomName: body.roomName,
+              name: body.name || "Convidado",
+              isAdmin: Boolean(body.isAdmin)
+            })
+          }
+        );
+        const data = await res.json();
+        return Response.json(data, { status: res.status, headers: cors });
+      } catch (error) {
+        return Response.json({ error: error.message }, { status: 500, headers: cors });
+      }
+    }
+
+    return Response.json({ error: "Rota não encontrada" }, { status: 404, headers: cors });
   }
 };
