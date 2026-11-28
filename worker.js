@@ -1,4 +1,3 @@
-
 const CONFIG = {
   APP_ID: "6b015da2344deb23880707ae",
   DOMAIN: "onybye.metered.live",
@@ -19,7 +18,7 @@ export default {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type",
-      "Content-Type": "application/json"
+      "Content-Type": "application/json; charset=utf-8"
     };
 
     if (request.method === "OPTIONS") {
@@ -50,13 +49,16 @@ export default {
         `https://${CONFIG.DOMAIN}/api/v1/turn/current_usage`
       );
 
-      apiUrl.searchParams.set(
-        "secretKey",
-        CONFIG.TURN_SECRET_KEY
-      );
+      apiUrl.searchParams.set("secretKey", CONFIG.TURN_SECRET_KEY);
+      apiUrl.searchParams.set("_ts", Date.now().toString());
 
       const response = await fetch(apiUrl.toString(), {
-        headers: { Accept: "application/json" }
+        method: "GET",
+        cache: "no-store",
+        headers: {
+          Accept: "application/json",
+          "Cache-Control": "no-cache"
+        }
       });
 
       const raw = await response.text();
@@ -86,21 +88,30 @@ export default {
         );
       }
 
-      return Response.json({
-        success: true,
-        appId: CONFIG.APP_ID,
-        domain: CONFIG.DOMAIN,
-        quotaInGB: data.quotaInGB,
-        usageInGB: data.usageInGB,
-        overageInGB: data.overageInGB,
-        updatedAt: new Date().toISOString()
-      }, {
-        headers: {
-          ...cors,
-          "Cache-Control": "no-store"
-        }
-      });
+      const quotaInGB = Number(data.quotaInGB ?? 0);
+      const usageInGB = Number(data.usageInGB ?? 0);
+      const overageInGB = Number(data.overageInGB ?? 0);
+      const remainingInGB = Math.max(0, Number((quotaInGB - usageInGB).toFixed(6)));
 
+      return Response.json(
+        {
+          success: true,
+          appId: CONFIG.APP_ID,
+          domain: CONFIG.DOMAIN,
+          quotaInGB,
+          usageInGB,
+          overageInGB,
+          remainingInGB,
+          rawApi: data,
+          updatedAt: new Date().toISOString()
+        },
+        {
+          headers: {
+            ...cors,
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"
+          }
+        }
+      );
     } catch (error) {
       return Response.json(
         {
