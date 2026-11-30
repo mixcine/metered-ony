@@ -13,8 +13,6 @@ const WIN_LINES = [
   [2, 4, 6]
 ];
 
-const DEFAULT_METERED_USERNAME = "1176eedd6d74aa647f55129f";
-const DEFAULT_METERED_CREDENTIAL = "ui23lTtzXzs+S9Iq";
 const DEFAULT_TURN_LIMIT_MB = 480;
 const BYTES_PER_MB = 1024 * 1024;
 
@@ -25,6 +23,7 @@ const DEFAULT_PASTEFY_PART_NAME = "matered-credenciais";
 
 let memoryAccountsCache = {
   items: null,
+  pasteId: "",
   expiresAt: 0
 };
 
@@ -78,15 +77,24 @@ function parsePastefyAccounts(rawText) {
     data = JSON.parse(data.contents);
   }
 
-  if (!Array.isArray(data) || data.length === 0) {
+  const pasteId = typeof data?.pasteId === "string" ? data.pasteId : "";
+  const list = Array.isArray(data) ? data : (Array.isArray(data?.accounts) ? data.accounts : []);
+
+  if (!Array.isArray(list) || list.length === 0) {
     throw new Error("Lista de credenciais no Pastefy inválida ou vazia.");
   }
 
-  const valid = data
+  const valid = list
     .map((item, idx) => ({
-      label: String(item?.label || `Conta_${idx + 1}`),
+      id: String(item?.id || `acc_${idx + 1}`),
+      label: String(item?.label || item?.dominio || `Conta_${idx + 1}`),
+      dominio: String(item?.dominio || "").trim(),
       username: String(item?.username || "").trim(),
-      credential: String(item?.credential || "").trim()
+      credential: String(item?.credential || "").trim(),
+      secretKey: String(item?.secretKey || "").trim(),
+      status: String(item?.status || "ativa").trim(),
+      cycleStart: String(item?.cycleStart || "").trim(),
+      reiniciaEm: String(item?.reiniciaEm || "").trim()
     }))
     .filter((acc) => acc.username && acc.credential);
 
@@ -94,13 +102,17 @@ function parsePastefyAccounts(rawText) {
     throw new Error("Nenhuma credencial válida encontrada no Pastefy.");
   }
 
-  return valid;
+  return { pasteId, accounts: valid };
 }
 
-async function getMeteredAccounts(env) {
+async function getMeteredAccountsPayload(env) {
   const now = Date.now();
   if (memoryAccountsCache.items && memoryAccountsCache.items.length > 0 && now < memoryAccountsCache.expiresAt) {
-    return memoryAccountsCache.items;
+    return {
+      pasteId: memoryAccountsCache.pasteId,
+      total: memoryAccountsCache.items.length,
+      accounts: memoryAccountsCache.items
+    };
   }
 
   const ttlSec = Math.max(30, Number(env.METERED_CACHE_SECONDS || 300) || 300);
@@ -115,8 +127,16 @@ async function getMeteredAccounts(env) {
       if (cachedResp) {
         const text = await cachedResp.text();
         const parsed = parsePastefyAccounts(text);
-        memoryAccountsCache = { items: parsed, expiresAt: now + ttlSec * 1000 };
-        return parsed;
+        memoryAccountsCache = {
+          items: parsed.accounts,
+          pasteId: parsed.pasteId,
+          expiresAt: now + ttlSec * 1000
+        };
+        return {
+          pasteId: parsed.pasteId,
+          total: parsed.accounts.length,
+          accounts: parsed.accounts
+        };
       }
 
       const resp = await fetch(pastefyUrl, {
@@ -141,22 +161,52 @@ async function getMeteredAccounts(env) {
         })
       );
 
-      memoryAccountsCache = { items: parsed, expiresAt: now + ttlSec * 1000 };
-      return parsed;
+      memoryAccountsCache = {
+        items: parsed.accounts,
+        pasteId: parsed.pasteId,
+        expiresAt: now + ttlSec * 1000
+      };
+      return {
+        pasteId: parsed.pasteId,
+        total: parsed.accounts.length,
+        accounts: parsed.accounts
+      };
     } catch (_) {
       if (memoryAccountsCache.items && memoryAccountsCache.items.length > 0) {
-        return memoryAccountsCache.items;
+        return {
+          pasteId: memoryAccountsCache.pasteId,
+          total: memoryAccountsCache.items.length,
+          accounts: memoryAccountsCache.items
+        };
       }
     }
   }
 
-  return [
-    {
-      label: "Conta_1",
-      username: env.TURN_USERNAME ? String(env.TURN_USERNAME) : DEFAULT_METERED_USERNAME,
-      credential: env.TURN_CREDENTIAL ? String(env.TURN_CREDENTIAL) : DEFAULT_METERED_CREDENTIAL
-    }
-  ];
+  const fallbackList = [];
+  if (env.TURN_USERNAME && env.TURN_CREDENTIAL) {
+    fallbackList.push({
+      id: "acc_env",
+      label: String(env.METERED_APP_NAME || "Conta_ENV"),
+      dominio: env.METERED_APP_NAME ? `${String(env.METERED_APP_NAME).trim()}.metered.live` : "",
+      username: String(env.TURN_USERNAME).trim(),
+      credential: String(env.TURN_CREDENTIAL).trim(),
+      secretKey: String(env.METERED_SECRET_KEY || "").trim(),
+      status: "ativa",
+      cycleStart: "",
+      reiniciaEm: ""
+    });
+  }
+
+  return {
+    pasteId: "",
+    total: fallbackList.length,
+    accounts: fallbackList
+  };
+}
+
+async function getMeteredAccounts(env) {
+  const payload = await getMeteredAccountsPayload(env);
+  return payload.accounts;
 }
 
 function buildIceServersForAccount(account) {
@@ -200,10 +250,10 @@ function getCycleKeyAndDaysRemaining(nowMs = Date.now()) {
 }
 
 async function fetchRealMeteredUsage(env) {
-  const appName = String(env.METERED_APP_NAME || "onybye").trim();
+  const appName = String(env.METERED_APP_NAME || "").trim();
   const secretKey = String(env.METERED_SECRET_KEY || "").trim();
 
-  if (!secretKey) return null;
+  if (!appName || !secretKey) return null;
 
   try {
     const resp = await fetch(
@@ -338,6 +388,14 @@ export class LobbyManager extends DurableObject {
 
     if (url.pathname === "/internal/ice-config" && request.method === "GET") {
       const accounts = await getMeteredAccounts(this.env);
+      if (accounts.length === 0) {
+        return json({
+          ok: false,
+          error: "Nenhuma conta TURN configurada.",
+          iceServers: buildIceServersForAccount({ username: "", credential: "" })
+        });
+      }
+
       const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env);
       const rawIdx = url.searchParams.get("account");
       const forceRefresh = url.searchParams.get("force") === "1";
@@ -377,8 +435,11 @@ export class LobbyManager extends DurableObject {
     if (url.pathname === "/internal/ice-config/report-failure" && request.method === "POST") {
       const body = await readJson(request);
       const accounts = await getMeteredAccounts(this.env);
-      const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env);
+      if (accounts.length === 0) {
+        return json({ ok: false, error: "Nenhuma conta TURN configurada." });
+      }
 
+      const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env);
       const reportedUser = String(body?.username || accounts[safeIdx].username || "").trim();
       const reason = String(body?.reason || "ice_failed").slice(0, 80);
       const force = Boolean(body?.force);
@@ -452,8 +513,11 @@ export class LobbyManager extends DurableObject {
     if (url.pathname === "/internal/ice-config/usage" && request.method === "POST") {
       const body = await readJson(request);
       const accounts = await getMeteredAccounts(this.env);
-      const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env);
+      if (accounts.length === 0) {
+        return json({ ok: false, error: "Nenhuma conta TURN configurada." });
+      }
 
+      const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env);
       const targetUser = String(body?.username || accounts[safeIdx].username || "").trim();
       const deltaBytes = Math.max(0, Number(body?.bytes) || 0);
 
@@ -676,7 +740,7 @@ export class GameRoom extends DurableObject {
 
     const activeSockets = this.ctx.getWebSockets();
     if (activeSockets.length >= MAX_PLAYERS) {
-      return new Response("Sala cheia. Limite de 5 jogadores.", { status: 409 });
+      return new Response("Sala cheia. Limite de 5 jogadores.", { status: 409, headers: corsHeaders() });
     }
 
     const pair = new WebSocketPair();
@@ -987,6 +1051,14 @@ export default {
     const lobbyId = env.LOBBY_MANAGER.idFromName("global-lobby");
     const lobby = env.LOBBY_MANAGER.get(lobbyId);
 
+    if (url.pathname === "/ice-config/accounts" && request.method === "GET") {
+      const payload = await getMeteredAccountsPayload(env);
+      return json({
+        ok: true,
+        ...payload
+      }, 200, cors);
+    }
+
     if (url.pathname === "/ice-config" && request.method === "GET") {
       const query = new URLSearchParams();
       if (url.searchParams.has("account")) {
@@ -1098,20 +1170,20 @@ export default {
 
       const code = safeRoomName(url.searchParams.get("room")).toUpperCase();
       if (!code) {
-        return new Response("Código da sala obrigatório.", { status: 400 });
+        return new Response("Código da sala obrigatório.", { status: 400, headers: cors });
       }
 
       const roomResponse = await lobby.fetch(
         `https://lobby.internal/internal/room?code=${encodeURIComponent(code)}`
       );
       if (!roomResponse.ok) {
-        return new Response("Sala não encontrada.", { status: 404 });
+        return new Response("Sala não encontrada.", { status: 404, headers: cors });
       }
 
       const { room } = await roomResponse.json();
       const requestedRegion = url.searchParams.get("region");
       if (requestedRegion && normalizeRegion(requestedRegion) !== room.region) {
-        return new Response("A região não corresponde à sala.", { status: 400 });
+        return new Response("A região não corresponde à sala.", { status: 400, headers: cors });
       }
 
       const id = env.GAME_ROOM.idFromName(code);
@@ -1139,6 +1211,7 @@ export default {
         "POST /matchmaking/find",
         "GET /game?room=CODIGO",
         "GET /ice-config",
+        "GET /ice-config/accounts",
         "POST /ice-config/report-failure",
         "POST /ice-config/usage",
         "GET /health"
