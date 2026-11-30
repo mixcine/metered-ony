@@ -12,18 +12,6 @@ const PASTEFY_ACCOUNTS_URL = "https://pastefy.app/DvqI7epF/raw";
 const DEFAULT_TURN_LIMIT_MB = 480;
 const BYTES_PER_MB = 1024 * 1024;
 
-const FALLBACK_ACCOUNTS = [
-  {
-    label: "onybye",
-    dominio: "onybye.metered.live",
-    secretKey: "4PtKDYT3ZR5iNuaUeQqtWbEkRxOY-_UXe7cZJty-SaDP5_31",
-    username: "4403ddf2b9dcc48f918e5804",
-    credential: "3XidVPUFSG5DU/rf",
-    status: "active",
-    reiniciaEm: "2026-12-01"
-  }
-];
-
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -62,13 +50,22 @@ function makeRoomCode() {
   return Array.from(bytes, (b) => ROOM_CODE_CHARS[b % ROOM_CODE_CHARS.length]).join("");
 }
 
-async function readJsonFromText(rawText) {
+function parseJsonSafe(rawText) {
   if (!rawText || typeof rawText !== "string") return null;
   try {
     return JSON.parse(rawText);
   } catch {
     return null;
   }
+}
+
+function extractPayload(url, rawText) {
+  const parsed = parseJsonSafe(rawText);
+  const obj = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? { ...parsed } : {};
+  for (const [k, v] of url.searchParams.entries()) {
+    if (obj[k] === undefined) obj[k] = v;
+  }
+  return obj;
 }
 
 function extractRawArray(input, depth = 0) {
@@ -103,7 +100,7 @@ function extractRawArray(input, depth = 0) {
 function parsePastefyList(rawText) {
   const rawList = extractRawArray(rawText);
   if (!Array.isArray(rawList) || !rawList.length) {
-    throw new Error("Lista de contas inválida");
+    throw new Error("Lista de contas inválida no JSON do Pastefy");
   }
 
   const todayIso = new Date().toISOString().slice(0, 10);
@@ -132,7 +129,9 @@ function parsePastefyList(rawText) {
     })
     .filter((acc) => acc.username && acc.credential);
 
-  if (!normalized.length) throw new Error("Nenhuma conta válida na lista");
+  if (!normalized.length) {
+    throw new Error("Nenhuma conta válida encontrada no JSON do Pastefy");
+  }
 
   const activeOnly = normalized.filter((acc) => acc.status === "active");
   return activeOnly.length ? activeOnly : normalized;
@@ -142,9 +141,7 @@ async function getMeteredAccounts(env, forceReload = false) {
   const now = Date.now();
   const url = String(env?.METERED_ACCOUNTS_URL || PASTEFY_ACCOUNTS_URL).trim();
 
-  if (forceReload) {
-    accountsCache = { items: null, expiresAt: 0, url };
-  } else if (accountsCache.items?.length && accountsCache.url === url && now < accountsCache.expiresAt) {
+  if (!forceReload && accountsCache.items?.length && accountsCache.url === url && now < accountsCache.expiresAt) {
     return accountsCache.items;
   }
 
@@ -161,15 +158,15 @@ async function getMeteredAccounts(env, forceReload = false) {
         };
 
     const resp = await fetch(url, fetchOpts);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status} ao buscar Pastefy`);
     const parsed = parsePastefyList(await resp.text());
     accountsCache = { items: parsed, expiresAt: now + ttlMs, url };
     return parsed;
-  } catch {
-    if (!forceReload && accountsCache.items?.length) {
+  } catch (err) {
+    if (!forceReload && accountsCache.items?.length && accountsCache.url === url) {
       return accountsCache.items;
     }
-    return FALLBACK_ACCOUNTS;
+    throw new Error(err?.message || "Falha ao obter lista do Pastefy");
   }
 }
 
@@ -295,141 +292,153 @@ export class LobbyManager extends DurableObject {
   async fetch(request) {
     await this.ready;
     const url = new URL(request.url);
-    const rawText = request.method === "POST" ? await request.text() : "";
-    const body = request.method === "POST" ? await readJsonFromText(rawText) : null;
+    const rawText = request.method !== "GET" && request.method !== "HEAD" ? await request.text() : "";
+    const body = extractPayload(url, rawText);
     const forceReload = shouldForceReload(url, body);
 
     if (url.pathname === "/internal/ice-config" || url.pathname === "/internal/ice-config/reload") {
-      const reloadNow = forceReload || url.pathname.endsWith("/reload");
-      const accounts = await getMeteredAccounts(this.env, reloadNow);
-      const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env, reloadNow);
-      const rawIdx = url.searchParams.get("account");
-      const forceRefresh = url.searchParams.get("force") === "1";
+      try {
+        const reloadNow = forceReload || url.pathname.endsWith("/reload");
+        const accounts = await getMeteredAccounts(this.env, reloadNow);
+        const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env, reloadNow);
+        const rawIdx = url.searchParams.get("account");
+        const forceRefresh = url.searchParams.get("force") === "1";
 
-      let chosenIdx = safeIdx;
-      if (rawIdx !== null && rawIdx !== "") {
-        chosenIdx = Math.max(0, Number(rawIdx) || 0) % accounts.length;
-      } else if (forceRefresh && this.turnQuota.accounts[accounts[safeIdx].username]?.exhausted) {
-        const nextIdx = accounts.findIndex((a) => !this.turnQuota.accounts[a.username]?.exhausted);
-        if (nextIdx !== -1) {
-          chosenIdx = nextIdx;
-          this.turnQuota.activeIndex = nextIdx;
+        let chosenIdx = safeIdx;
+        if (rawIdx !== null && rawIdx !== "") {
+          chosenIdx = Math.max(0, Number(rawIdx) || 0) % accounts.length;
+        } else if (forceRefresh && this.turnQuota.accounts[accounts[safeIdx].username]?.exhausted) {
+          const nextIdx = accounts.findIndex((a) => !this.turnQuota.accounts[a.username]?.exhausted);
+          if (nextIdx !== -1) {
+            chosenIdx = nextIdx;
+            this.turnQuota.activeIndex = nextIdx;
+          }
         }
+
+        await this.ctx.storage.put("turnQuota", this.turnQuota);
+        const selected = accounts[chosenIdx];
+        const rec = this.turnQuota.accounts[selected.username];
+
+        return json({
+          ok: true,
+          reloaded: reloadNow,
+          accountIndex: chosenIdx,
+          totalAccounts: accounts.length,
+          accountLabel: selected.label,
+          dominio: selected.dominio,
+          username: selected.username,
+          status: selected.status,
+          reiniciaEm: selected.reiniciaEm,
+          daysRemaining,
+          ...this.accountQuotaView(rec, limitMb),
+          iceServers: buildIceServersForAccount(selected)
+        });
+      } catch (err) {
+        return json({ ok: false, error: err?.message || "Falha ao obter contas do Pastefy" }, 502);
       }
-
-      await this.ctx.storage.put("turnQuota", this.turnQuota);
-      const selected = accounts[chosenIdx];
-      const rec = this.turnQuota.accounts[selected.username];
-
-      return json({
-        ok: true,
-        reloaded: reloadNow,
-        accountIndex: chosenIdx,
-        totalAccounts: accounts.length,
-        accountLabel: selected.label,
-        dominio: selected.dominio,
-        username: selected.username,
-        status: selected.status,
-        reiniciaEm: selected.reiniciaEm,
-        daysRemaining,
-        ...this.accountQuotaView(rec, limitMb),
-        iceServers: buildIceServersForAccount(selected)
-      });
     }
 
-    if (url.pathname === "/internal/ice-config/report-failure" && request.method === "POST") {
-      const accounts = await getMeteredAccounts(this.env, forceReload);
-      const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env, forceReload);
+    if (url.pathname === "/internal/ice-config/report-failure") {
+      try {
+        const accounts = await getMeteredAccounts(this.env, forceReload);
+        const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env, forceReload);
 
-      const reportedUser = String(body?.username || accounts[safeIdx].username || "").trim();
-      const reason = String(body?.reason || "ice_failed").slice(0, 80);
-      const force = Boolean(body?.force);
+        const reportedUser = String(body?.username || accounts[safeIdx].username || "").trim();
+        const reason = String(body?.reason || "ice_failed").slice(0, 80);
+        const force = Boolean(body?.force);
 
-      let failedIdx = accounts.findIndex((a) => a.username === reportedUser);
-      if (failedIdx === -1) failedIdx = safeIdx;
+        let failedIdx = accounts.findIndex((a) => a.username === reportedUser);
+        if (failedIdx === -1) failedIdx = safeIdx;
 
-      const failedAcc = accounts[failedIdx];
-      const failedRec = this.turnQuota.accounts[failedAcc.username];
-      failedRec.failures = (Number(failedRec.failures) || 0) + 1;
-      failedRec.lastReason = reason;
-      failedRec.updatedAt = Date.now();
+        const failedAcc = accounts[failedIdx];
+        const failedRec = this.turnQuota.accounts[failedAcc.username];
+        failedRec.failures = (Number(failedRec.failures) || 0) + 1;
+        failedRec.lastReason = reason;
+        failedRec.updatedAt = Date.now();
 
-      const shouldMarkExhausted = force || failedRec.failures >= 2 || /quota|limit|401|407|exhaust/i.test(reason);
-      if (shouldMarkExhausted) failedRec.exhausted = true;
+        const shouldMarkExhausted = force || failedRec.failures >= 2 || /quota|limit|401|407|exhaust/i.test(reason);
+        if (shouldMarkExhausted) failedRec.exhausted = true;
 
-      let nextIdx = (failedIdx + 1) % accounts.length;
-      for (let offset = 1; offset <= accounts.length; offset++) {
-        const candidateIdx = (failedIdx + offset) % accounts.length;
-        if (!this.turnQuota.accounts[accounts[candidateIdx].username]?.exhausted) {
-          nextIdx = candidateIdx;
-          break;
+        let nextIdx = (failedIdx + 1) % accounts.length;
+        for (let offset = 1; offset <= accounts.length; offset++) {
+          const candidateIdx = (failedIdx + offset) % accounts.length;
+          if (!this.turnQuota.accounts[accounts[candidateIdx].username]?.exhausted) {
+            nextIdx = candidateIdx;
+            break;
+          }
         }
-      }
 
-      if (accounts.every((a) => this.turnQuota.accounts[a.username]?.exhausted)) {
-        for (const a of accounts) {
-          this.turnQuota.accounts[a.username].exhausted = false;
-          this.turnQuota.accounts[a.username].failures = 0;
+        if (accounts.every((a) => this.turnQuota.accounts[a.username]?.exhausted)) {
+          for (const a of accounts) {
+            this.turnQuota.accounts[a.username].exhausted = false;
+            this.turnQuota.accounts[a.username].failures = 0;
+          }
+          nextIdx = (failedIdx + 1) % accounts.length;
         }
-        nextIdx = (failedIdx + 1) % accounts.length;
+
+        this.turnQuota.activeIndex = nextIdx;
+        await this.ctx.storage.put("turnQuota", this.turnQuota);
+
+        const nextAcc = accounts[nextIdx];
+        const nextRec = this.turnQuota.accounts[nextAcc.username];
+
+        return json({
+          ok: true,
+          reloaded: forceReload,
+          markedExhausted: shouldMarkExhausted,
+          accountIndex: nextIdx,
+          totalAccounts: accounts.length,
+          nextUsername: nextAcc.username,
+          nextAccountLabel: nextAcc.label,
+          accountLabel: nextAcc.label,
+          dominio: nextAcc.dominio,
+          status: nextAcc.status,
+          reiniciaEm: nextAcc.reiniciaEm,
+          daysRemaining,
+          ...this.accountQuotaView(nextRec, limitMb),
+          iceServers: buildIceServersForAccount(nextAcc)
+        });
+      } catch (err) {
+        return json({ ok: false, error: err?.message || "Falha ao rotacionar conta do Pastefy" }, 502);
       }
-
-      this.turnQuota.activeIndex = nextIdx;
-      await this.ctx.storage.put("turnQuota", this.turnQuota);
-
-      const nextAcc = accounts[nextIdx];
-      const nextRec = this.turnQuota.accounts[nextAcc.username];
-
-      return json({
-        ok: true,
-        reloaded: forceReload,
-        markedExhausted: shouldMarkExhausted,
-        accountIndex: nextIdx,
-        totalAccounts: accounts.length,
-        nextUsername: nextAcc.username,
-        nextAccountLabel: nextAcc.label,
-        accountLabel: nextAcc.label,
-        dominio: nextAcc.dominio,
-        status: nextAcc.status,
-        reiniciaEm: nextAcc.reiniciaEm,
-        daysRemaining,
-        ...this.accountQuotaView(nextRec, limitMb),
-        iceServers: buildIceServersForAccount(nextAcc)
-      });
     }
 
-    if (url.pathname === "/internal/ice-config/usage" && request.method === "POST") {
-      const accounts = await getMeteredAccounts(this.env, forceReload);
-      const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env, forceReload);
+    if (url.pathname === "/internal/ice-config/usage") {
+      try {
+        const accounts = await getMeteredAccounts(this.env, forceReload);
+        const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env, forceReload);
 
-      const targetUser = String(body?.username || accounts[safeIdx].username || "").trim();
-      const deltaBytes = Math.max(0, Number(body?.bytes) || 0);
+        const targetUser = String(body?.username || accounts[safeIdx].username || "").trim();
+        const deltaBytes = Math.max(0, Number(body?.bytes) || 0);
 
-      let targetIdx = accounts.findIndex((a) => a.username === targetUser);
-      if (targetIdx === -1) targetIdx = safeIdx;
+        let targetIdx = accounts.findIndex((a) => a.username === targetUser);
+        if (targetIdx === -1) targetIdx = safeIdx;
 
-      const targetAcc = accounts[targetIdx];
-      const rec = this.turnQuota.accounts[targetAcc.username];
-      rec.bytesUsed = (Number(rec.bytesUsed) || 0) + deltaBytes;
-      rec.updatedAt = Date.now();
+        const targetAcc = accounts[targetIdx];
+        const rec = this.turnQuota.accounts[targetAcc.username];
+        rec.bytesUsed = (Number(rec.bytesUsed) || 0) + deltaBytes;
+        rec.updatedAt = Date.now();
 
-      if (rec.bytesUsed >= limitMb * BYTES_PER_MB) {
-        rec.exhausted = true;
-        const nextAvailable = accounts.findIndex(
-          (a) => !this.turnQuota.accounts[a.username]?.exhausted && a.username !== targetAcc.username
-        );
-        if (nextAvailable !== -1) this.turnQuota.activeIndex = nextAvailable;
+        if (rec.bytesUsed >= limitMb * BYTES_PER_MB) {
+          rec.exhausted = true;
+          const nextAvailable = accounts.findIndex(
+            (a) => !this.turnQuota.accounts[a.username]?.exhausted && a.username !== targetAcc.username
+          );
+          if (nextAvailable !== -1) this.turnQuota.activeIndex = nextAvailable;
+        }
+
+        await this.ctx.storage.put("turnQuota", this.turnQuota);
+
+        return json({
+          ok: true,
+          username: targetAcc.username,
+          accountLabel: rec.label,
+          daysRemaining,
+          ...this.accountQuotaView(rec, limitMb)
+        });
+      } catch (err) {
+        return json({ ok: false, error: err?.message || "Falha ao registrar uso" }, 502);
       }
-
-      await this.ctx.storage.put("turnQuota", this.turnQuota);
-
-      return json({
-        ok: true,
-        username: targetAcc.username,
-        accountLabel: rec.label,
-        daysRemaining,
-        ...this.accountQuotaView(rec, limitMb)
-      });
     }
 
     if (url.pathname === "/internal/room" && request.method === "GET") {
@@ -437,7 +446,7 @@ export class LobbyManager extends DurableObject {
       return room ? json({ ok: true, room }) : json({ ok: false, error: "Sala não encontrada." }, 404);
     }
 
-    if (url.pathname === "/internal/update" && request.method === "POST") {
+    if (url.pathname === "/internal/update") {
       if (!body || typeof body.code !== "string") return json({ error: "Dados inválidos." }, 400);
       const code = body.code.toUpperCase();
       const room = this.rooms[code];
@@ -454,7 +463,7 @@ export class LobbyManager extends DurableObject {
       return json({ ok: true });
     }
 
-    if (url.pathname === "/rooms/create" && request.method === "POST") {
+    if (url.pathname === "/rooms/create") {
       const code = await this.createRoom({
         region: normalizeRegion(body?.region),
         name: safeRoomName(body?.name) || "Partida ONY"
@@ -462,8 +471,8 @@ export class LobbyManager extends DurableObject {
       return json({ ok: true, code, room: this.rooms[code], maxPlayers: MAX_PLAYERS }, 201);
     }
 
-    if (url.pathname === "/rooms/list" && request.method === "GET") {
-      const reqRegion = url.searchParams.get("region");
+    if (url.pathname === "/rooms/list") {
+      const reqRegion = body?.region || url.searchParams.get("region");
       const region = reqRegion ? normalizeRegion(reqRegion) : null;
       const rooms = Object.values(this.rooms)
         .filter((r) => r.players < MAX_PLAYERS && (!region || r.region === region))
@@ -471,7 +480,7 @@ export class LobbyManager extends DurableObject {
       return json({ ok: true, rooms, maxPlayers: MAX_PLAYERS });
     }
 
-    if (url.pathname === "/rooms/join" && request.method === "POST") {
+    if (url.pathname === "/rooms/join") {
       const code = safeRoomName(body?.code).toUpperCase();
       const room = this.rooms[code];
       if (!room) return json({ ok: false, error: "Código de sala inválido." }, 404);
@@ -486,7 +495,7 @@ export class LobbyManager extends DurableObject {
       });
     }
 
-    if (url.pathname === "/matchmaking/find" && request.method === "POST") {
+    if (url.pathname === "/matchmaking/find") {
       const region = normalizeRegion(body?.region);
       const available = Object.values(this.rooms)
         .filter((r) => r.region === region && r.players < MAX_PLAYERS)
@@ -822,7 +831,7 @@ export default {
 
         const response = await lobby.fetch(`https://lobby.internal${internalPath}`);
         const rawBody = await response.text();
-        if (!response.ok) return new Response(rawBody, { status: response.status, headers: { ...CORS_HEADERS } });
+        if (!response.ok) return new Response(rawBody, { status: response.status, headers: { "Content-Type": "application/json; charset=utf-8", ...CORS_HEADERS } });
 
         try {
           const parsed = JSON.parse(rawBody);
@@ -840,12 +849,12 @@ export default {
           }
           return json(parsed, response.status);
         } catch {
-          return new Response(rawBody, { status: response.status, headers: { ...CORS_HEADERS } });
+          return new Response(rawBody, { status: response.status, headers: { "Content-Type": "application/json; charset=utf-8", ...CORS_HEADERS } });
         }
       }
 
-      if ((url.pathname === "/ice-config/report-failure" || url.pathname === "/ice-config/usage") && request.method === "POST") {
-        const textBody = await request.text();
+      if (url.pathname === "/ice-config/report-failure" || url.pathname === "/ice-config/usage") {
+        const textBody = request.method !== "GET" && request.method !== "HEAD" ? await request.text() : "{}";
         const response = await lobby.fetch(`https://lobby.internal/internal${url.pathname}${url.search}`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
