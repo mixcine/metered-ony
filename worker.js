@@ -13,20 +13,13 @@ const WIN_LINES = [
   [2, 4, 6]
 ];
 
-const DEFAULT_METERED_USERNAME = "1176eedd6d74aa647f55129f";
-const DEFAULT_METERED_CREDENTIAL = "ui23lTtzXzs+S9Iq";
+const DEFAULT_PASTEFY_FOLDER_ID = "DvqI7epF";
 const DEFAULT_TURN_LIMIT_MB = 480;
 const BYTES_PER_MB = 1024 * 1024;
-
-const DEFAULT_PASTEFY_API_KEY =
-  "cGtzAjhCUnFoVVaC33USW3AkgrrP2ODpXT44eiopqVwDNMAfgvxzF7qQgtsb";
 const DEFAULT_PASTEFY_PASTE_ID = "fKPMN7uS";
 const DEFAULT_PASTEFY_PART_NAME = "matered-credenciais";
 
-let memoryAccountsCache = {
-  items: null,
-  expiresAt: 0
-};
+let memoryAccountsCache = { items: null, expiresAt: 0 };
 
 function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -69,29 +62,64 @@ async function readJson(request) {
   }
 }
 
-function parsePastefyAccounts(rawText) {
-  let data = typeof rawText === "string" ? JSON.parse(rawText) : rawText;
+function extractCredentialCandidates(node, out = []) {
+  if (!node) return out;
 
-  if (Array.isArray(data) && data[0]?.contents !== undefined) {
-    data = typeof data[0].contents === "string" ? JSON.parse(data[0].contents) : data[0].contents;
-  } else if (data && typeof data === "object" && !Array.isArray(data) && typeof data.contents === "string") {
-    data = JSON.parse(data.contents);
+  if (typeof node === "string") {
+    const trimmed = node.trim();
+    if (
+      (trimmed.startsWith("[") && trimmed.endsWith("]")) ||
+      (trimmed.startsWith("{") && trimmed.endsWith("}"))
+    ) {
+      try {
+        extractCredentialCandidates(JSON.parse(trimmed), out);
+      } catch (_) {}
+    }
+    return out;
   }
 
-  if (!Array.isArray(data) || data.length === 0) {
-    throw new Error("Lista de credenciais no Pastefy inválida ou vazia.");
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      extractCredentialCandidates(item, out);
+    }
+    return out;
   }
 
-  const valid = data
+  if (typeof node === "object") {
+    if (typeof node.username === "string" && typeof node.credential === "string") {
+      out.push(node);
+    }
+    if (Array.isArray(node.accounts)) {
+      extractCredentialCandidates(node.accounts, out);
+    }
+    if (Array.isArray(node.pastes)) {
+      extractCredentialCandidates(node.pastes, out);
+    }
+    if (node.contents !== undefined) {
+      extractCredentialCandidates(node.contents, out);
+    }
+    if (node.content !== undefined) {
+      extractCredentialCandidates(node.content, out);
+    }
+  }
+
+  return out;
+}
+
+function parsePastefyFolderAccounts(rawPayload) {
+  const data = typeof rawPayload === "string" ? JSON.parse(rawPayload) : rawPayload;
+  const rawAccounts = extractCredentialCandidates(data, []);
+
+  const valid = rawAccounts
     .map((item, idx) => ({
-      label: String(item?.label || `Conta_${idx + 1}`),
+      label: String(item?.label || `Conta_${idx + 1}`).trim(),
       username: String(item?.username || "").trim(),
       credential: String(item?.credential || "").trim()
     }))
     .filter((acc) => acc.username && acc.credential);
 
   if (valid.length === 0) {
-    throw new Error("Nenhuma credencial válida encontrada no Pastefy.");
+    throw new Error("Nenhuma credencial válida encontrada na pasta do Pastefy.");
   }
 
   return valid;
@@ -104,32 +132,37 @@ async function getMeteredAccounts(env) {
   }
 
   const ttlSec = Math.max(30, Number(env.METERED_CACHE_SECONDS || 300) || 300);
-  const pastefyUrl = String(env.METERED_ACCOUNTS_URL || "").trim();
+  const folderId = String(env.PASTEFY_FOLDER_ID || DEFAULT_PASTEFY_FOLDER_ID).trim();
+  const apiKey = String(env.PASTEFY_API_KEY || "").trim();
 
-  if (pastefyUrl) {
+  if (folderId && apiKey) {
     try {
+      const folderUrl = `https://pastefy.app/api/v2/folder/${encodeURIComponent(folderId)}`;
       const cache = caches.default;
-      const cacheKey = new Request(`https://cache.internal/pastefy-metered?u=${encodeURIComponent(pastefyUrl)}`);
-      const cachedResp = await cache.match(cacheKey);
+      const cacheKey = new Request(`https://cache.internal/pastefy-folder?id=${encodeURIComponent(folderId)}`);
 
+      const cachedResp = await cache.match(cacheKey);
       if (cachedResp) {
-        const text = await cachedResp.text();
-        const parsed = parsePastefyAccounts(text);
+        const cachedText = await cachedResp.text();
+        const parsed = parsePastefyFolderAccounts(cachedText);
         memoryAccountsCache = { items: parsed, expiresAt: now + ttlSec * 1000 };
         return parsed;
       }
 
-      const resp = await fetch(pastefyUrl, {
-        headers: { "Accept": "application/json, text/plain;q=0.9" },
+      const resp = await fetch(folderUrl, {
+        headers: {
+          "Accept": "application/json",
+          "Authorization": `Bearer ${apiKey}`
+        },
         cf: { cacheTtl: ttlSec, cacheEverything: true }
       });
 
       if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status} ao buscar Pastefy`);
+        throw new Error(`HTTP ${resp.status} ao buscar pasta ${folderId} no Pastefy`);
       }
 
       const text = await resp.text();
-      const parsed = parsePastefyAccounts(text);
+      const parsed = parsePastefyFolderAccounts(text);
 
       await cache.put(
         cacheKey,
@@ -150,42 +183,31 @@ async function getMeteredAccounts(env) {
     }
   }
 
-  return [
-    {
-      label: "Conta_1",
-      username: env.TURN_USERNAME ? String(env.TURN_USERNAME) : DEFAULT_METERED_USERNAME,
-      credential: env.TURN_CREDENTIAL ? String(env.TURN_CREDENTIAL) : DEFAULT_METERED_CREDENTIAL
-    }
-  ];
+  if (env.TURN_USERNAME && env.TURN_CREDENTIAL) {
+    return [
+      {
+        label: "Conta_Env",
+        username: String(env.TURN_USERNAME).trim(),
+        credential: String(env.TURN_CREDENTIAL).trim()
+      }
+    ];
+  }
+
+  throw new Error(
+    "Credenciais TURN indisponíveis: configure PASTEFY_API_KEY/PASTEFY_FOLDER_ID ou TURN_USERNAME/TURN_CREDENTIAL."
+  );
 }
 
 function buildIceServersForAccount(account) {
   const turnUser = account.username;
   const turnPass = account.credential;
-
   return [
     { urls: "stun:stun.relay.metered.ca:80" },
     { urls: "stun:stun.cloudflare.com:3478" },
-    {
-      urls: "turn:global.relay.metered.ca:80",
-      username: turnUser,
-      credential: turnPass
-    },
-    {
-      urls: "turn:global.relay.metered.ca:80?transport=tcp",
-      username: turnUser,
-      credential: turnPass
-    },
-    {
-      urls: "turn:global.relay.metered.ca:443",
-      username: turnUser,
-      credential: turnPass
-    },
-    {
-      urls: "turns:global.relay.metered.ca:443?transport=tcp",
-      username: turnUser,
-      credential: turnPass
-    }
+    { urls: "turn:global.relay.metered.ca:80", username: turnUser, credential: turnPass },
+    { urls: "turn:global.relay.metered.ca:80?transport=tcp", username: turnUser, credential: turnPass },
+    { urls: "turn:global.relay.metered.ca:443", username: turnUser, credential: turnPass },
+    { urls: "turns:global.relay.metered.ca:443?transport=tcp", username: turnUser, credential: turnPass }
   ];
 }
 
@@ -202,38 +224,27 @@ function getCycleKeyAndDaysRemaining(nowMs = Date.now()) {
 async function fetchRealMeteredUsage(env) {
   const appName = String(env.METERED_APP_NAME || "onybye").trim();
   const secretKey = String(env.METERED_SECRET_KEY || "").trim();
-
   if (!secretKey) return null;
-
   try {
     const resp = await fetch(
       `https://${encodeURIComponent(appName)}.metered.live/api/v1/turn/current_usage?secretKey=${encodeURIComponent(secretKey)}`,
       { cf: { cacheTtl: 60, cacheEverything: true } }
     );
-
     if (!resp.ok) return null;
-
     const data = await resp.json();
     const limitMb = Math.round((Number(data.quotaInGB) || 0.5) * 1000);
     const usedMb = Number(((Number(data.usageInGB) || 0) * 1000).toFixed(2));
     const remainingMb = Math.max(0, Number((limitMb - usedMb).toFixed(2)));
-
-    return {
-      usedMb,
-      remainingMb,
-      limitMb,
-      exhausted: remainingMb <= 5
-    };
+    return { usedMb, remainingMb, limitMb, exhausted: remainingMb <= 5 };
   } catch {
     return null;
   }
 }
 
 async function syncQuotaToPastefy(env, snapshot) {
-  const apiKey = String(env.PASTEFY_API_KEY || DEFAULT_PASTEFY_API_KEY).trim();
+  const apiKey = String(env.PASTEFY_API_KEY || "").trim();
   const pasteId = String(env.PASTEFY_PASTE_ID || DEFAULT_PASTEFY_PASTE_ID).trim();
   const partName = String(env.PASTEFY_PART_NAME || DEFAULT_PASTEFY_PART_NAME).trim();
-
   if (!apiKey || !pasteId) return;
 
   const usedMb = Number(snapshot?.usedMb ?? 0);
@@ -241,7 +252,6 @@ async function syncQuotaToPastefy(env, snapshot) {
   const remainingMb = Number(
     snapshot?.remainingMb ?? Math.max(0, Number((limitMb - usedMb).toFixed(2)))
   );
-
   const payload = {
     updatedAt: new Date().toISOString(),
     source: snapshot?.source || "ice-config",
@@ -253,7 +263,6 @@ async function syncQuotaToPastefy(env, snapshot) {
     daysRemaining: Number(snapshot?.daysRemaining ?? 0),
     exhausted: Boolean(snapshot?.exhausted)
   };
-
   const formatted = JSON.stringify(payload, null, 2);
 
   try {
@@ -266,12 +275,7 @@ async function syncQuotaToPastefy(env, snapshot) {
       body: JSON.stringify({
         title: "ONY Metered TURN Quota",
         content: formatted,
-        parts: [
-          {
-            name: partName,
-            content: formatted
-          }
-        ]
+        parts: [{ name: partName, content: formatted }]
       })
     });
   } catch (_) {}
@@ -286,9 +290,10 @@ export class LobbyManager extends DurableObject {
         ctx.storage.get("turnQuota")
       ]);
       this.rooms = rooms && typeof rooms === "object" ? rooms : {};
-      this.turnQuota = turnQuota && typeof turnQuota === "object"
-        ? turnQuota
-        : { cycleKey: "", activeIndex: 0, accounts: {} };
+      this.turnQuota =
+        turnQuota && typeof turnQuota === "object"
+          ? turnQuota
+          : { cycleKey: "", activeIndex: 0, accounts: {} };
     });
   }
 
@@ -378,7 +383,6 @@ export class LobbyManager extends DurableObject {
       const body = await readJson(request);
       const accounts = await getMeteredAccounts(this.env);
       const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env);
-
       const reportedUser = String(body?.username || accounts[safeIdx].username || "").trim();
       const reason = String(body?.reason || "ice_failed").slice(0, 80);
       const force = Boolean(body?.force);
@@ -393,7 +397,6 @@ export class LobbyManager extends DurableObject {
         exhausted: false,
         failures: 0
       };
-
       failedRec.failures = (Number(failedRec.failures) || 0) + 1;
       failedRec.lastReason = reason;
       failedRec.updatedAt = Date.now();
@@ -453,7 +456,6 @@ export class LobbyManager extends DurableObject {
       const body = await readJson(request);
       const accounts = await getMeteredAccounts(this.env);
       const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env);
-
       const targetUser = String(body?.username || accounts[safeIdx].username || "").trim();
       const deltaBytes = Math.max(0, Number(body?.bytes) || 0);
 
@@ -467,14 +469,15 @@ export class LobbyManager extends DurableObject {
         exhausted: false,
         failures: 0
       };
-
       rec.bytesUsed = (Number(rec.bytesUsed) || 0) + deltaBytes;
       rec.updatedAt = Date.now();
 
       const limitBytes = limitMb * BYTES_PER_MB;
       if (rec.bytesUsed >= limitBytes) {
         rec.exhausted = true;
-        const nextAvailable = accounts.findIndex((a) => !this.turnQuota.accounts[a.username]?.exhausted && a.username !== targetAcc.username);
+        const nextAvailable = accounts.findIndex(
+          (a) => !this.turnQuota.accounts[a.username]?.exhausted && a.username !== targetAcc.username
+        );
         if (nextAvailable !== -1) {
           this.turnQuota.activeIndex = nextAvailable;
         }
@@ -485,6 +488,7 @@ export class LobbyManager extends DurableObject {
 
       const usedMb = Number((rec.bytesUsed / BYTES_PER_MB).toFixed(2));
       const remainingMb = Math.max(0, Number((limitMb - usedMb).toFixed(2)));
+
       return json({
         ok: true,
         username: targetAcc.username,
@@ -500,9 +504,7 @@ export class LobbyManager extends DurableObject {
     if (url.pathname === "/internal/room" && request.method === "GET") {
       const code = safeRoomName(url.searchParams.get("code")).toUpperCase();
       const room = this.rooms[code];
-      return room
-        ? json({ ok: true, room })
-        : json({ ok: false, error: "Sala não encontrada." }, 404);
+      return room ? json({ ok: true, room }) : json({ ok: false, error: "Sala não encontrada." }, 404);
     }
 
     if (url.pathname === "/internal/update" && request.method === "POST") {
@@ -520,14 +522,12 @@ export class LobbyManager extends DurableObject {
         ? Math.max(0, Math.min(MAX_PLAYERS, Math.floor(players)))
         : room.players;
       room.updatedAt = Date.now();
-
       if (room.players === 0) {
         delete this.rooms[code];
       } else {
         room.status = room.players >= MAX_PLAYERS ? "full" : "waiting";
         this.rooms[code] = room;
       }
-
       await this.ctx.storage.put("rooms", this.rooms);
       return json({ ok: true });
     }
@@ -537,12 +537,7 @@ export class LobbyManager extends DurableObject {
       const region = normalizeRegion(body?.region);
       const name = safeRoomName(body?.name) || "Partida ONY";
       const code = await this.createRoom({ region, name });
-      return json({
-        ok: true,
-        code,
-        room: this.rooms[code],
-        maxPlayers: MAX_PLAYERS
-      }, 201);
+      return json({ ok: true, code, room: this.rooms[code], maxPlayers: MAX_PLAYERS }, 201);
     }
 
     if (url.pathname === "/rooms/list" && request.method === "GET") {
@@ -580,7 +575,6 @@ export class LobbyManager extends DurableObject {
       const available = Object.values(this.rooms)
         .filter((room) => room.region === region && room.players < MAX_PLAYERS)
         .sort((a, b) => a.players - b.players || b.updatedAt - a.updatedAt)[0];
-
       if (available) {
         return json({
           ok: true,
@@ -591,16 +585,8 @@ export class LobbyManager extends DurableObject {
           created: false
         });
       }
-
       const code = await this.createRoom({ region, name: "Partida rápida" });
-      return json({
-        ok: true,
-        code,
-        region,
-        players: 0,
-        maxPlayers: MAX_PLAYERS,
-        created: true
-      }, 201);
+      return json({ ok: true, code, region, players: 0, maxPlayers: MAX_PLAYERS, created: true }, 201);
     }
 
     return json({ error: "Rota do LobbyManager não encontrada." }, 404);
@@ -611,7 +597,6 @@ export class LobbyManager extends DurableObject {
     do {
       code = makeRoomCode();
     } while (this.rooms[code]);
-
     this.rooms[code] = {
       code,
       name,
@@ -622,7 +607,6 @@ export class LobbyManager extends DurableObject {
       createdAt: Date.now(),
       updatedAt: Date.now()
     };
-
     await this.ctx.storage.put("rooms", this.rooms);
     return code;
   }
@@ -638,7 +622,6 @@ export class GameRoom extends DurableObject {
     this.turn = "X";
     this.winner = null;
     this.draw = false;
-
     this.ready = ctx.blockConcurrencyWhile(async () => {
       const saved = await ctx.storage.get("gameState");
       if (saved) {
@@ -649,11 +632,13 @@ export class GameRoom extends DurableObject {
         this.moveSequence = Number(saved.moveSequence) || 0;
         this.tttPlayers = new Map(Array.isArray(saved.tttPlayers) ? saved.tttPlayers : []);
       }
-
       for (const socket of this.ctx.getWebSockets()) {
         const attachment = socket.deserializeAttachment();
         if (attachment?.playerId) {
-          this.playerStates.set(attachment.playerId, attachment.state || this.defaultPlayerState());
+          this.playerStates.set(
+            attachment.playerId,
+            attachment.state || this.defaultPlayerState()
+          );
         }
       }
     });
@@ -701,20 +686,19 @@ export class GameRoom extends DurableObject {
       const attachment = socket.deserializeAttachment();
       if (!attachment?.playerId) continue;
       const existingState = attachment.state || this.defaultPlayerState();
-      this.send(server, {
-        type: "existingPlayer",
-        id: attachment.playerId,
-        ...existingState
-      });
+      this.send(server, { type: "existingPlayer", id: attachment.playerId, ...existingState });
     }
 
-    this.broadcast({
-      type: "playerJoined",
-      id: playerId,
-      ...state,
-      players: activeSockets.length + 1,
-      maxPlayers: MAX_PLAYERS
-    }, server);
+    this.broadcast(
+      {
+        type: "playerJoined",
+        id: playerId,
+        ...state,
+        players: activeSockets.length + 1,
+        maxPlayers: MAX_PLAYERS
+      },
+      server
+    );
 
     await this.updateLobbyCount(activeSockets.length + 1);
     return new Response(null, { status: 101, webSocket: client });
@@ -782,8 +766,8 @@ export class GameRoom extends DurableObject {
     } catch {
       return;
     }
-
     if (!data || typeof data.type !== "string") return;
+
     const attachment = socket.deserializeAttachment();
     const playerId = attachment?.playerId;
     if (!playerId) return;
@@ -814,20 +798,24 @@ export class GameRoom extends DurableObject {
     }
 
     if (data.type === "quickMessage") {
-      const rawText = typeof data.message === "string"
-        ? data.message
-        : typeof data.text === "string"
+      const rawText =
+        typeof data.message === "string"
+          ? data.message
+          : typeof data.text === "string"
           ? data.text
           : "";
       const cleanMessage = rawText.trim().slice(0, 120);
       if (!cleanMessage) return;
-      this.broadcast({
-        type: "quickMessage",
-        id: playerId,
-        from: playerId,
-        senderId: playerId,
-        message: cleanMessage
-      }, socket);
+      this.broadcast(
+        {
+          type: "quickMessage",
+          id: playerId,
+          from: playerId,
+          senderId: playerId,
+          message: cleanMessage
+        },
+        socket
+      );
       return;
     }
 
@@ -845,22 +833,26 @@ export class GameRoom extends DurableObject {
       socket.serializeAttachment({ playerId, state });
 
       const clientTime = Number(data.t);
-      const timestamp = Number.isFinite(clientTime) && Math.abs(Date.now() - clientTime) < 6e4
-        ? clientTime
-        : Date.now();
+      const timestamp =
+        Number.isFinite(clientTime) && Math.abs(Date.now() - clientTime) < 6e4
+          ? clientTime
+          : Date.now();
       const sequence = ++this.moveSequence;
 
-      this.broadcast({
-        type: "playerMove",
-        id: playerId,
-        x,
-        y,
-        z,
-        rotation,
-        t: timestamp,
-        seq: sequence,
-        serverTime: Date.now()
-      }, socket);
+      this.broadcast(
+        {
+          type: "playerMove",
+          id: playerId,
+          x,
+          y,
+          z,
+          rotation,
+          t: timestamp,
+          seq: sequence,
+          serverTime: Date.now()
+        },
+        socket
+      );
       return;
     }
 
@@ -878,7 +870,6 @@ export class GameRoom extends DurableObject {
       const mark = usedMarks.has("X") ? "O" : "X";
       const existingPlayerIds = Array.from(this.tttPlayers.keys()).filter((id) => id !== playerId);
       this.tttPlayers.set(playerId, { id: playerId, name: cleanName, mark });
-
       await this.persistGameState();
       this.send(socket, { type: "joined-room", id: playerId, mark, existingPlayerIds });
       this.broadcast({ type: "room-state", state: await this.getRoomSnapshot() });
@@ -891,13 +882,11 @@ export class GameRoom extends DurableObject {
       if (!player || this.winner || this.draw || this.tttPlayers.size < 2) return;
       if (player.mark !== this.turn) return;
       if (!Number.isInteger(index) || index < 0 || index > 8 || this.board[index] !== null) return;
-
       this.board[index] = player.mark;
       this.evaluateBoard();
       if (!this.winner && !this.draw) {
         this.turn = this.turn === "X" ? "O" : "X";
       }
-
       await this.persistGameState();
       this.broadcast({ type: "room-state", state: await this.getRoomSnapshot() });
       return;
@@ -1095,25 +1084,21 @@ export default {
       if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
         return new Response("Use WebSocket.", { status: 400, headers: cors });
       }
-
       const code = safeRoomName(url.searchParams.get("room")).toUpperCase();
       if (!code) {
         return new Response("Código da sala obrigatório.", { status: 400 });
       }
-
       const roomResponse = await lobby.fetch(
         `https://lobby.internal/internal/room?code=${encodeURIComponent(code)}`
       );
       if (!roomResponse.ok) {
         return new Response("Sala não encontrada.", { status: 404 });
       }
-
       const { room } = await roomResponse.json();
       const requestedRegion = url.searchParams.get("region");
       if (requestedRegion && normalizeRegion(requestedRegion) !== room.region) {
         return new Response("A região não corresponde à sala.", { status: 400 });
       }
-
       const id = env.GAME_ROOM.idFromName(code);
       const locationHint = room.region === "EU" ? "weur" : "sam";
       const gameRoom = env.GAME_ROOM.get(id, { locationHint });
@@ -1121,28 +1106,31 @@ export default {
     }
 
     if (url.pathname === "/health") {
-      return json({
-        ok: true,
-        service: "ONY Multiplayer",
-        regions: ["BR", "EU"],
-        maxPlayers: MAX_PLAYERS
-      }, 200, cors);
+      return json(
+        { ok: true, service: "ONY Multiplayer", regions: ["BR", "EU"], maxPlayers: MAX_PLAYERS },
+        200,
+        cors
+      );
     }
 
-    return json({
-      ok: true,
-      service: "ONY Multiplayer Server",
-      endpoints: [
-        "POST /rooms/create",
-        "GET /rooms/list?region=BR",
-        "POST /rooms/join",
-        "POST /matchmaking/find",
-        "GET /game?room=CODIGO",
-        "GET /ice-config",
-        "POST /ice-config/report-failure",
-        "POST /ice-config/usage",
-        "GET /health"
-      ]
-    }, 200, cors);
+    return json(
+      {
+        ok: true,
+        service: "ONY Multiplayer Server",
+        endpoints: [
+          "POST /rooms/create",
+          "GET /rooms/list?region=BR",
+          "POST /rooms/join",
+          "POST /matchmaking/find",
+          "GET /game?room=CODIGO",
+          "GET /ice-config",
+          "POST /ice-config/report-failure",
+          "POST /ice-config/usage",
+          "GET /health"
+        ]
+      },
+      200,
+      cors
+    );
   }
 };
