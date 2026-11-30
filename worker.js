@@ -18,7 +18,7 @@ const BYTES_PER_MB = 1024 * 1024;
 
 const DEFAULT_PASTEFY_API_KEY =
   "cGtzAjhCUnFoVVaC33USW3AkgrrP2ODpXT44eiopqVwDNMAfgvxzF7qQgtsb";
-const DEFAULT_PASTEFY_PASTE_ID = "fKPMN7uS";
+const DEFAULT_PASTEFY_PASTE_ID = "DvqI7epF";
 const DEFAULT_PASTEFY_PART_NAME = "matered-credenciais";
 
 let memoryAccountsCache = {
