@@ -27,7 +27,8 @@ const FALLBACK_ACCOUNTS = [
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization"
+  "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  "Access-Control-Max-Age": "86400"
 };
 
 let accountsCache = { items: null, expiresAt: 0, url: "" };
@@ -61,9 +62,10 @@ function makeRoomCode() {
   return Array.from(bytes, (b) => ROOM_CODE_CHARS[b % ROOM_CODE_CHARS.length]).join("");
 }
 
-async function readJson(request) {
+async function readJsonFromText(rawText) {
+  if (!rawText || typeof rawText !== "string") return null;
   try {
-    return await request.json();
+    return JSON.parse(rawText);
   } catch {
     return null;
   }
@@ -138,7 +140,7 @@ function parsePastefyList(rawText) {
 
 async function getMeteredAccounts(env, forceReload = false) {
   const now = Date.now();
-  const url = String(env.METERED_ACCOUNTS_URL || PASTEFY_ACCOUNTS_URL).trim();
+  const url = String(env?.METERED_ACCOUNTS_URL || PASTEFY_ACCOUNTS_URL).trim();
 
   if (forceReload) {
     accountsCache = { items: null, expiresAt: 0, url };
@@ -146,7 +148,7 @@ async function getMeteredAccounts(env, forceReload = false) {
     return accountsCache.items;
   }
 
-  const ttlMs = Math.max(30, Number(env.METERED_CACHE_SECONDS || 300) || 300) * 1000;
+  const ttlMs = Math.max(30, Number(env?.METERED_CACHE_SECONDS || 300) || 300) * 1000;
 
   try {
     const fetchOpts = forceReload
@@ -233,7 +235,7 @@ export class LobbyManager extends DurableObject {
 
   ensureTurnCycle(accounts, env, forceSync = false) {
     const { cycleKey, daysRemaining } = getCycleInfo();
-    const limitMb = Math.max(50, Number(env.TURN_QUOTA_LIMIT_MB || DEFAULT_TURN_LIMIT_MB) || DEFAULT_TURN_LIMIT_MB);
+    const limitMb = Math.max(50, Number(env?.TURN_QUOTA_LIMIT_MB || DEFAULT_TURN_LIMIT_MB) || DEFAULT_TURN_LIMIT_MB);
 
     if (this.turnQuota.cycleKey !== cycleKey) {
       this.turnQuota = { cycleKey, activeIndex: 0, accounts: {} };
@@ -293,7 +295,8 @@ export class LobbyManager extends DurableObject {
   async fetch(request) {
     await this.ready;
     const url = new URL(request.url);
-    const body = request.method === "POST" ? await readJson(request) : null;
+    const rawText = request.method === "POST" ? await request.text() : "";
+    const body = request.method === "POST" ? await readJsonFromText(rawText) : null;
     const forceReload = shouldForceReload(url, body);
 
     if (url.pathname === "/internal/ice-config" || url.pathname === "/internal/ice-config/reload") {
@@ -589,7 +592,7 @@ export class GameRoom extends DurableObject {
       return json({ ok: true, service: "ONY GameRoom", players: activeSockets.length, maxPlayers: MAX_PLAYERS });
     }
     if (activeSockets.length >= MAX_PLAYERS) {
-      return new Response("Sala cheia. Limite de 5 jogadores.", { status: 409 });
+      return new Response("Sala cheia. Limite de 5 jogadores.", { status: 409, headers: CORS_HEADERS });
     }
 
     const [client, server] = Object.values(new WebSocketPair());
@@ -769,136 +772,160 @@ export default {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
 
-    const url = new URL(request.url);
-    const lobby = env.LOBBY_MANAGER.get(env.LOBBY_MANAGER.idFromName("global-lobby"));
-
-    if (url.pathname === "/pastefy" && request.method === "GET") {
-      const reloadNow = shouldForceReload(url);
-      const pastefyUrl = String(env.METERED_ACCOUNTS_URL || PASTEFY_ACCOUNTS_URL).trim();
-
-      try {
-        const resp = await fetch(pastefyUrl, {
-          headers: { Accept: "application/json, text/plain;q=0.9" },
-          ...(reloadNow ? { cache: "no-store" } : {})
-        });
-        const rawText = await resp.text();
-        if (!resp.ok) {
-          return json({ ok: false, status: resp.status, error: `HTTP ${resp.status}`, raw: rawText }, 502);
-        }
-
-        const accounts = await getMeteredAccounts(env, reloadNow);
-        return json({
-          ok: true,
-          reloaded: reloadNow,
-          url: pastefyUrl,
-          total: accounts.length,
-          accounts
-        });
-      } catch (err) {
-        return json({ ok: false, error: err.message || "Falha ao ler Pastefy" }, 500);
+    try {
+      const url = new URL(request.url);
+      if (!env?.LOBBY_MANAGER) {
+        return json({ ok: false, error: "Binding LOBBY_MANAGER ausente no Worker." }, 500);
       }
-    }
 
-    if ((url.pathname === "/ice-config" || url.pathname === "/ice-config/reload") && request.method === "GET") {
-      const reloadNow = shouldForceReload(url) || url.pathname.endsWith("/reload");
-      const query = new URLSearchParams();
-      for (const k of ["account", "force"]) {
-        if (url.searchParams.has(k)) query.set(k, url.searchParams.get(k));
-      }
-      if (reloadNow) query.set("reload", "1");
-      const qs = query.toString();
+      const lobby = env.LOBBY_MANAGER.get(env.LOBBY_MANAGER.idFromName("global-lobby"));
 
-      const internalPath = url.pathname.endsWith("/reload")
-        ? `/internal/ice-config/reload${qs ? `?${qs}` : ""}`
-        : `/internal/ice-config${qs ? `?${qs}` : ""}`;
+      if (url.pathname === "/pastefy" && request.method === "GET") {
+        const reloadNow = shouldForceReload(url);
+        const pastefyUrl = String(env.METERED_ACCOUNTS_URL || PASTEFY_ACCOUNTS_URL).trim();
 
-      const response = await lobby.fetch(`https://lobby.internal${internalPath}`);
-      const rawBody = await response.text();
-      if (!response.ok) return new Response(rawBody, { status: response.status, headers: { ...CORS_HEADERS } });
-
-      try {
-        const parsed = JSON.parse(rawBody);
-        const accounts = await getMeteredAccounts(env, reloadNow);
-        const activeAccount = accounts.find((a) => a.username === parsed.username) || accounts[0];
-        const realUsage = await fetchRealMeteredUsage(activeAccount, reloadNow);
-
-        if (realUsage) {
-          Object.assign(parsed, {
-            usedMb: realUsage.usedMb,
-            remainingMb: realUsage.remainingMb,
-            limitMb: realUsage.limitMb,
-            exhausted: realUsage.exhausted
+        try {
+          const resp = await fetch(pastefyUrl, {
+            headers: { Accept: "application/json, text/plain;q=0.9" },
+            ...(reloadNow ? { cache: "no-store" } : {})
           });
+          const rawText = await resp.text();
+          if (!resp.ok) {
+            return json({ ok: false, status: resp.status, error: `HTTP ${resp.status}`, raw: rawText }, 502);
+          }
+
+          const accounts = await getMeteredAccounts(env, reloadNow);
+          return json({
+            ok: true,
+            reloaded: reloadNow,
+            url: pastefyUrl,
+            total: accounts.length,
+            accounts
+          });
+        } catch (err) {
+          return json({ ok: false, error: err.message || "Falha ao ler Pastefy" }, 500);
         }
-        return json(parsed, response.status);
-      } catch {
-        return new Response(rawBody, { status: response.status, headers: { ...CORS_HEADERS } });
       }
-    }
 
-    if ((url.pathname === "/ice-config/report-failure" || url.pathname === "/ice-config/usage") && request.method === "POST") {
-      const textBody = await request.text();
-      const response = await lobby.fetch(new Request(`https://lobby.internal/internal${url.pathname}${url.search}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: textBody
-      }));
-      return new Response(await response.text(), {
-        status: response.status,
-        headers: { "Content-Type": "application/json; charset=utf-8", ...CORS_HEADERS }
+      if ((url.pathname === "/ice-config" || url.pathname === "/ice-config/reload") && request.method === "GET") {
+        const reloadNow = shouldForceReload(url) || url.pathname.endsWith("/reload");
+        const query = new URLSearchParams();
+        for (const k of ["account", "force"]) {
+          if (url.searchParams.has(k)) query.set(k, url.searchParams.get(k));
+        }
+        if (reloadNow) query.set("reload", "1");
+        const qs = query.toString();
+
+        const internalPath = url.pathname.endsWith("/reload")
+          ? `/internal/ice-config/reload${qs ? `?${qs}` : ""}`
+          : `/internal/ice-config${qs ? `?${qs}` : ""}`;
+
+        const response = await lobby.fetch(`https://lobby.internal${internalPath}`);
+        const rawBody = await response.text();
+        if (!response.ok) return new Response(rawBody, { status: response.status, headers: { ...CORS_HEADERS } });
+
+        try {
+          const parsed = JSON.parse(rawBody);
+          const accounts = await getMeteredAccounts(env, reloadNow);
+          const activeAccount = accounts.find((a) => a.username === parsed.username) || accounts[0];
+          const realUsage = await fetchRealMeteredUsage(activeAccount, reloadNow);
+
+          if (realUsage) {
+            Object.assign(parsed, {
+              usedMb: realUsage.usedMb,
+              remainingMb: realUsage.remainingMb,
+              limitMb: realUsage.limitMb,
+              exhausted: realUsage.exhausted
+            });
+          }
+          return json(parsed, response.status);
+        } catch {
+          return new Response(rawBody, { status: response.status, headers: { ...CORS_HEADERS } });
+        }
+      }
+
+      if ((url.pathname === "/ice-config/report-failure" || url.pathname === "/ice-config/usage") && request.method === "POST") {
+        const textBody = await request.text();
+        const response = await lobby.fetch(`https://lobby.internal/internal${url.pathname}${url.search}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: textBody || "{}"
+        });
+        return new Response(await response.text(), {
+          status: response.status,
+          headers: { "Content-Type": "application/json; charset=utf-8", ...CORS_HEADERS }
+        });
+      }
+
+      if (["/rooms/create", "/rooms/list", "/rooms/join", "/matchmaking/find"].includes(url.pathname)) {
+        const forwardHeaders = new Headers();
+        forwardHeaders.set("Content-Type", request.headers.get("Content-Type") || "application/json");
+
+        const init = {
+          method: request.method,
+          headers: forwardHeaders
+        };
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          init.body = (await request.text()) || "{}";
+        }
+
+        const response = await lobby.fetch(`https://lobby.internal${url.pathname}${url.search}`, init);
+        const bodyText = await response.text();
+        const headers = new Headers(response.headers);
+        for (const [k, v] of Object.entries(CORS_HEADERS)) headers.set(k, v);
+        if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json; charset=utf-8");
+        return new Response(bodyText, { status: response.status, headers });
+      }
+
+      if (url.pathname === "/game") {
+        if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+          return new Response("Use WebSocket.", { status: 400, headers: CORS_HEADERS });
+        }
+        const code = safeRoomName(url.searchParams.get("room")).toUpperCase();
+        if (!code) return new Response("Código da sala obrigatório.", { status: 400, headers: CORS_HEADERS });
+
+        const roomResponse = await lobby.fetch(`https://lobby.internal/internal/room?code=${encodeURIComponent(code)}`);
+        if (!roomResponse.ok) return new Response("Sala não encontrada.", { status: 404, headers: CORS_HEADERS });
+
+        const { room } = await roomResponse.json();
+        const reqRegion = url.searchParams.get("region");
+        if (reqRegion && normalizeRegion(reqRegion) !== room.region) {
+          return new Response("A região não corresponde à sala.", { status: 400, headers: CORS_HEADERS });
+        }
+
+        const roomDO = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(code), {
+          locationHint: room.region === "EU" ? "weur" : "sam"
+        });
+        return roomDO.fetch(request);
+      }
+
+      if (url.pathname === "/health") {
+        return json({ ok: true, service: "ONY Multiplayer", regions: ["BR", "EU"], maxPlayers: MAX_PLAYERS });
+      }
+
+      return json({
+        ok: true,
+        service: "ONY Multiplayer Server",
+        endpoints: [
+          "GET /pastefy",
+          "GET /pastefy?reload=1",
+          "POST /rooms/create",
+          "GET /rooms/list?region=BR",
+          "POST /rooms/join",
+          "POST /matchmaking/find",
+          "GET /game?room=CODIGO",
+          "GET /ice-config",
+          "GET /ice-config/reload",
+          "POST /ice-config/report-failure",
+          "POST /ice-config/usage",
+          "GET /health"
+        ]
       });
+    } catch (err) {
+      return json({
+        ok: false,
+        error: err?.message || "Erro interno no Worker"
+      }, 500);
     }
-
-    if (["/rooms/create", "/rooms/list", "/rooms/join", "/matchmaking/find"].includes(url.pathname)) {
-      const response = await lobby.fetch(new Request(`https://lobby.internal${url.pathname}${url.search}`, request));
-      const headers = new Headers(response.headers);
-      for (const [k, v] of Object.entries(CORS_HEADERS)) headers.set(k, v);
-      return new Response(response.body, { status: response.status, headers });
-    }
-
-    if (url.pathname === "/game") {
-      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
-        return new Response("Use WebSocket.", { status: 400, headers: CORS_HEADERS });
-      }
-      const code = safeRoomName(url.searchParams.get("room")).toUpperCase();
-      if (!code) return new Response("Código da sala obrigatório.", { status: 400, headers: CORS_HEADERS });
-
-      const roomResponse = await lobby.fetch(`https://lobby.internal/internal/room?code=${encodeURIComponent(code)}`);
-      if (!roomResponse.ok) return new Response("Sala não encontrada.", { status: 404, headers: CORS_HEADERS });
-
-      const { room } = await roomResponse.json();
-      const reqRegion = url.searchParams.get("region");
-      if (reqRegion && normalizeRegion(reqRegion) !== room.region) {
-        return new Response("A região não corresponde à sala.", { status: 400, headers: CORS_HEADERS });
-      }
-
-      const roomDO = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(code), {
-        locationHint: room.region === "EU" ? "weur" : "sam"
-      });
-      return roomDO.fetch(request);
-    }
-
-    if (url.pathname === "/health") {
-      return json({ ok: true, service: "ONY Multiplayer", regions: ["BR", "EU"], maxPlayers: MAX_PLAYERS });
-    }
-
-    return json({
-      ok: true,
-      service: "ONY Multiplayer Server",
-      endpoints: [
-        "GET /pastefy",
-        "GET /pastefy?reload=1",
-        "POST /rooms/create",
-        "GET /rooms/list?region=BR",
-        "POST /rooms/join",
-        "POST /matchmaking/find",
-        "GET /game?room=CODIGO",
-        "GET /ice-config",
-        "GET /ice-config/reload",
-        "POST /ice-config/report-failure",
-        "POST /ice-config/usage",
-        "GET /health"
-      ]
-    });
   }
 };
