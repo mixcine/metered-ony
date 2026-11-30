@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 
 const MAX_PLAYERS = 5;
+const EMPTY_ROOM_TTL_MS = 20000;
 const ROOM_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const WIN_LINES = [
   [0, 1, 2], [3, 4, 5], [6, 7, 8],
@@ -230,6 +231,20 @@ export class LobbyManager extends DurableObject {
     });
   }
 
+  async pruneStaleRooms() {
+    const now = Date.now();
+    let changed = false;
+    for (const [code, room] of Object.entries(this.rooms)) {
+      if (!room || (room.players <= 0 && now - (room.updatedAt || room.createdAt || 0) > EMPTY_ROOM_TTL_MS)) {
+        delete this.rooms[code];
+        changed = true;
+      }
+    }
+    if (changed) {
+      await this.ctx.storage.put("rooms", this.rooms);
+    }
+  }
+
   ensureTurnCycle(accounts, env, forceSync = false) {
     const { cycleKey, daysRemaining } = getCycleInfo();
     const limitMb = Math.max(50, Number(env?.TURN_QUOTA_LIMIT_MB || DEFAULT_TURN_LIMIT_MB) || DEFAULT_TURN_LIMIT_MB);
@@ -271,6 +286,7 @@ export class LobbyManager extends DurableObject {
   }
 
   async createRoom({ region, name }) {
+    await this.pruneStaleRooms();
     let code;
     do { code = makeRoomCode(); } while (this.rooms[code]);
 
@@ -472,10 +488,11 @@ export class LobbyManager extends DurableObject {
     }
 
     if (url.pathname === "/rooms/list") {
+      await this.pruneStaleRooms();
       const reqRegion = body?.region || url.searchParams.get("region");
       const region = reqRegion ? normalizeRegion(reqRegion) : null;
       const rooms = Object.values(this.rooms)
-        .filter((r) => r.players < MAX_PLAYERS && (!region || r.region === region))
+        .filter((r) => r.players > 0 && r.players < MAX_PLAYERS && (!region || r.region === region))
         .sort((a, b) => b.updatedAt - a.updatedAt);
       return json({ ok: true, rooms, maxPlayers: MAX_PLAYERS });
     }
@@ -496,9 +513,10 @@ export class LobbyManager extends DurableObject {
     }
 
     if (url.pathname === "/matchmaking/find") {
+      await this.pruneStaleRooms();
       const region = normalizeRegion(body?.region);
       const available = Object.values(this.rooms)
-        .filter((r) => r.region === region && r.players < MAX_PLAYERS)
+        .filter((r) => r.region === region && r.players > 0 && r.players < MAX_PLAYERS)
         .sort((a, b) => a.players - b.players || b.updatedAt - a.updatedAt)[0];
 
       if (available) {
