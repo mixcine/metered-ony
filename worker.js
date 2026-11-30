@@ -163,7 +163,7 @@ async function getMeteredAccounts(env, forceReload = false) {
     const parsed = parsePastefyList(await resp.text());
     accountsCache = { items: parsed, expiresAt: now + ttlMs, url };
     return parsed;
-  } catch (err) {
+  } catch {
     if (!forceReload && accountsCache.items?.length) {
       return accountsCache.items;
     }
@@ -296,7 +296,7 @@ export class LobbyManager extends DurableObject {
     const body = request.method === "POST" ? await readJson(request) : null;
     const forceReload = shouldForceReload(url, body);
 
-    if ((url.pathname === "/internal/ice-config" || url.pathname === "/internal/ice-config/reload")) {
+    if (url.pathname === "/internal/ice-config" || url.pathname === "/internal/ice-config/reload") {
       const reloadNow = forceReload || url.pathname.endsWith("/reload");
       const accounts = await getMeteredAccounts(this.env, reloadNow);
       const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env, reloadNow);
@@ -772,6 +772,33 @@ export default {
     const url = new URL(request.url);
     const lobby = env.LOBBY_MANAGER.get(env.LOBBY_MANAGER.idFromName("global-lobby"));
 
+    if (url.pathname === "/pastefy" && request.method === "GET") {
+      const reloadNow = shouldForceReload(url);
+      const pastefyUrl = String(env.METERED_ACCOUNTS_URL || PASTEFY_ACCOUNTS_URL).trim();
+
+      try {
+        const resp = await fetch(pastefyUrl, {
+          headers: { Accept: "application/json, text/plain;q=0.9" },
+          ...(reloadNow ? { cache: "no-store" } : {})
+        });
+        const rawText = await resp.text();
+        if (!resp.ok) {
+          return json({ ok: false, status: resp.status, error: `HTTP ${resp.status}`, raw: rawText }, 502);
+        }
+
+        const accounts = await getMeteredAccounts(env, reloadNow);
+        return json({
+          ok: true,
+          reloaded: reloadNow,
+          url: pastefyUrl,
+          total: accounts.length,
+          accounts
+        });
+      } catch (err) {
+        return json({ ok: false, error: err.message || "Falha ao ler Pastefy" }, 500);
+      }
+    }
+
     if ((url.pathname === "/ice-config" || url.pathname === "/ice-config/reload") && request.method === "GET") {
       const reloadNow = shouldForceReload(url) || url.pathname.endsWith("/reload");
       const query = new URLSearchParams();
@@ -859,6 +886,8 @@ export default {
       ok: true,
       service: "ONY Multiplayer Server",
       endpoints: [
+        "GET /pastefy",
+        "GET /pastefy?reload=1",
         "POST /rooms/create",
         "GET /rooms/list?region=BR",
         "POST /rooms/join",
