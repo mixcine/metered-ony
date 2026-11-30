@@ -14,6 +14,7 @@ const BYTES_PER_MB = 1024 * 1024;
 
 const FALLBACK_ACCOUNTS = [
   {
+    label: "onybye",
     dominio: "onybye.metered.live",
     secretKey: "4PtKDYT3ZR5iNuaUeQqtWbEkRxOY-_UXe7cZJty-SaDP5_31",
     username: "4403ddf2b9dcc48f918e5804",
@@ -29,7 +30,7 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Headers": "Content-Type, Authorization"
 };
 
-let accountsCache = { items: null, expiresAt: 0 };
+let accountsCache = { items: null, expiresAt: 0, url: "" };
 
 function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -46,6 +47,15 @@ function json(data, status = 200, extraHeaders = {}) {
 const normalizeRegion = (v) => (String(v || "BR").trim().toUpperCase() === "EU" ? "EU" : "BR");
 const safeRoomName = (v) => (typeof v === "string" ? v.trim().slice(0, 32) : "");
 
+function shouldForceReload(url, body = null) {
+  const qReload = String(url?.searchParams?.get("reload") || "").trim().toLowerCase();
+  const qRefresh = String(url?.searchParams?.get("refresh") || "").trim().toLowerCase();
+  const bodyReload = Boolean(
+    body && (body.reload === true || body.refresh === true || body.reload === 1 || body.refresh === 1)
+  );
+  return bodyReload || ["1", "true", "yes"].includes(qReload) || ["1", "true", "yes"].includes(qRefresh);
+}
+
 function makeRoomCode() {
   const bytes = crypto.getRandomValues(new Uint8Array(6));
   return Array.from(bytes, (b) => ROOM_CODE_CHARS[b % ROOM_CODE_CHARS.length]).join("");
@@ -59,25 +69,65 @@ async function readJson(request) {
   }
 }
 
-function parsePastefyList(rawText) {
-  let data = typeof rawText === "string" ? JSON.parse(rawText) : rawText;
-  if (!Array.isArray(data) && typeof data?.contents === "string") {
-    data = JSON.parse(data.contents);
+function extractRawArray(input, depth = 0) {
+  if (depth > 4 || input == null) return null;
+  if (Array.isArray(input)) {
+    if (input.length === 1 && input[0] && typeof input[0] === "object" && ("contents" in input[0] || "content" in input[0])) {
+      return extractRawArray(input[0].contents ?? input[0].content, depth + 1);
+    }
+    return input;
   }
-  if (!Array.isArray(data) || !data.length) {
+  if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (!trimmed) return null;
+    try {
+      return extractRawArray(JSON.parse(trimmed), depth + 1);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof input === "object") {
+    if (Array.isArray(input.accounts)) return input.accounts;
+    if (Array.isArray(input.items)) return input.items;
+    if (typeof input.contents === "string") return extractRawArray(input.contents, depth + 1);
+    if (typeof input.content === "string") return extractRawArray(input.content, depth + 1);
+    if (input.paste && typeof input.paste === "object") {
+      return extractRawArray(input.paste.contents ?? input.paste.content ?? input.paste.accounts, depth + 1);
+    }
+  }
+  return null;
+}
+
+function parsePastefyList(rawText) {
+  const rawList = extractRawArray(rawText);
+  if (!Array.isArray(rawList) || !rawList.length) {
     throw new Error("Lista de contas inválida");
   }
 
-  const normalized = data
-    .map((item, idx) => ({
-      label: item?.dominio ? String(item.dominio).replace(/\.metered\.live$/i, "") : `Conta_${idx + 1}`,
-      dominio: String(item?.dominio || "").trim(),
-      secretKey: String(item?.secretKey || "").trim(),
-      username: String(item?.username || "").trim(),
-      credential: String(item?.credential || "").trim(),
-      status: String(item?.status || "active").trim().toLowerCase(),
-      reiniciaEm: String(item?.reiniciaEm || "")
-    }))
+  const todayIso = new Date().toISOString().slice(0, 10);
+
+  const normalized = rawList
+    .map((item, idx) => {
+      const rawStatus = String(item?.status || "active").trim().toLowerCase();
+      const reiniciaEm = String(item?.reiniciaEm || "").trim();
+      const resetReached = rawStatus === "unavailable" && reiniciaEm && todayIso >= reiniciaEm;
+      const effectiveStatus = resetReached ? "active" : rawStatus;
+
+      const rawDomain = String(item?.dominio || "").trim();
+      const dominio = rawDomain
+        ? (rawDomain.includes(".") ? rawDomain : `${rawDomain}.metered.live`)
+        : "";
+
+      return {
+        label: String(item?.acc_t || (dominio ? dominio.replace(/\.metered\.live$/i, "") : `Conta_${idx + 1}`)).trim(),
+        dominio,
+        secretKey: String(item?.secretKey || "").trim(),
+        username: String(item?.username || "").trim(),
+        credential: String(item?.credential || "").trim(),
+        status: effectiveStatus,
+        reiniciaEm
+      };
+    })
     .filter((acc) => acc.username && acc.credential);
 
   if (!normalized.length) throw new Error("Nenhuma conta válida na lista");
@@ -86,26 +136,38 @@ function parsePastefyList(rawText) {
   return activeOnly.length ? activeOnly : normalized;
 }
 
-async function getMeteredAccounts(env) {
+async function getMeteredAccounts(env, forceReload = false) {
   const now = Date.now();
-  if (accountsCache.items?.length && now < accountsCache.expiresAt) {
+  const url = String(env.METERED_ACCOUNTS_URL || PASTEFY_ACCOUNTS_URL).trim();
+
+  if (forceReload) {
+    accountsCache = { items: null, expiresAt: 0, url };
+  } else if (accountsCache.items?.length && accountsCache.url === url && now < accountsCache.expiresAt) {
     return accountsCache.items;
   }
 
   const ttlMs = Math.max(30, Number(env.METERED_CACHE_SECONDS || 300) || 300) * 1000;
-  const url = String(env.METERED_ACCOUNTS_URL || PASTEFY_ACCOUNTS_URL).trim();
 
   try {
-    const resp = await fetch(url, {
-      headers: { Accept: "application/json, text/plain;q=0.9" },
-      cf: { cacheTtl: Math.floor(ttlMs / 1000), cacheEverything: true }
-    });
+    const fetchOpts = forceReload
+      ? {
+          headers: { Accept: "application/json, text/plain;q=0.9", "Cache-Control": "no-cache" },
+          cache: "no-store"
+        }
+      : {
+          headers: { Accept: "application/json, text/plain;q=0.9" }
+        };
+
+    const resp = await fetch(url, fetchOpts);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const parsed = parsePastefyList(await resp.text());
-    accountsCache = { items: parsed, expiresAt: now + ttlMs };
+    accountsCache = { items: parsed, expiresAt: now + ttlMs, url };
     return parsed;
-  } catch {
-    return accountsCache.items?.length ? accountsCache.items : FALLBACK_ACCOUNTS;
+  } catch (err) {
+    if (!forceReload && accountsCache.items?.length) {
+      return accountsCache.items;
+    }
+    return FALLBACK_ACCOUNTS;
   }
 }
 
@@ -130,7 +192,7 @@ function getCycleInfo(nowMs = Date.now()) {
   return { cycleKey, daysRemaining };
 }
 
-async function fetchRealMeteredUsage(account) {
+async function fetchRealMeteredUsage(account, forceReload = false) {
   const secretKey = String(account?.secretKey || "").trim();
   const dominio = String(account?.dominio || "").trim();
   if (!secretKey || !dominio) return null;
@@ -140,7 +202,7 @@ async function fetchRealMeteredUsage(account) {
   try {
     const resp = await fetch(
       `https://${encodeURIComponent(host)}/api/v1/turn/current_usage?secretKey=${encodeURIComponent(secretKey)}`,
-      { cf: { cacheTtl: 60, cacheEverything: true } }
+      forceReload ? { cache: "no-store" } : undefined
     );
     if (!resp.ok) return null;
 
@@ -169,7 +231,7 @@ export class LobbyManager extends DurableObject {
     });
   }
 
-  ensureTurnCycle(accounts, env) {
+  ensureTurnCycle(accounts, env, forceSync = false) {
     const { cycleKey, daysRemaining } = getCycleInfo();
     const limitMb = Math.max(50, Number(env.TURN_QUOTA_LIMIT_MB || DEFAULT_TURN_LIMIT_MB) || DEFAULT_TURN_LIMIT_MB);
 
@@ -180,9 +242,15 @@ export class LobbyManager extends DurableObject {
     accounts.forEach((acc, i) => {
       const label = acc.label || `Conta_${i + 1}`;
       const existing = this.turnQuota.accounts[acc.username];
-      this.turnQuota.accounts[acc.username] = existing
-        ? { ...existing, label }
-        : { label, bytesUsed: 0, exhausted: false, failures: 0, updatedAt: Date.now() };
+      if (!existing) {
+        this.turnQuota.accounts[acc.username] = { label, bytesUsed: 0, exhausted: false, failures: 0, updatedAt: Date.now() };
+      } else {
+        this.turnQuota.accounts[acc.username] = {
+          ...existing,
+          label,
+          ...(forceSync && acc.status === "active" ? { exhausted: false, failures: 0 } : {})
+        };
+      }
     });
 
     let safeIdx = Math.max(0, Number(this.turnQuota.activeIndex) || 0) % accounts.length;
@@ -226,10 +294,12 @@ export class LobbyManager extends DurableObject {
     await this.ready;
     const url = new URL(request.url);
     const body = request.method === "POST" ? await readJson(request) : null;
+    const forceReload = shouldForceReload(url, body);
 
-    if (url.pathname === "/internal/ice-config" && request.method === "GET") {
-      const accounts = await getMeteredAccounts(this.env);
-      const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env);
+    if ((url.pathname === "/internal/ice-config" || url.pathname === "/internal/ice-config/reload")) {
+      const reloadNow = forceReload || url.pathname.endsWith("/reload");
+      const accounts = await getMeteredAccounts(this.env, reloadNow);
+      const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env, reloadNow);
       const rawIdx = url.searchParams.get("account");
       const forceRefresh = url.searchParams.get("force") === "1";
 
@@ -250,11 +320,13 @@ export class LobbyManager extends DurableObject {
 
       return json({
         ok: true,
+        reloaded: reloadNow,
         accountIndex: chosenIdx,
         totalAccounts: accounts.length,
         accountLabel: selected.label,
         dominio: selected.dominio,
         username: selected.username,
+        status: selected.status,
         reiniciaEm: selected.reiniciaEm,
         daysRemaining,
         ...this.accountQuotaView(rec, limitMb),
@@ -263,8 +335,8 @@ export class LobbyManager extends DurableObject {
     }
 
     if (url.pathname === "/internal/ice-config/report-failure" && request.method === "POST") {
-      const accounts = await getMeteredAccounts(this.env);
-      const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env);
+      const accounts = await getMeteredAccounts(this.env, forceReload);
+      const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env, forceReload);
 
       const reportedUser = String(body?.username || accounts[safeIdx].username || "").trim();
       const reason = String(body?.reason || "ice_failed").slice(0, 80);
@@ -307,6 +379,7 @@ export class LobbyManager extends DurableObject {
 
       return json({
         ok: true,
+        reloaded: forceReload,
         markedExhausted: shouldMarkExhausted,
         accountIndex: nextIdx,
         totalAccounts: accounts.length,
@@ -314,6 +387,7 @@ export class LobbyManager extends DurableObject {
         nextAccountLabel: nextAcc.label,
         accountLabel: nextAcc.label,
         dominio: nextAcc.dominio,
+        status: nextAcc.status,
         reiniciaEm: nextAcc.reiniciaEm,
         daysRemaining,
         ...this.accountQuotaView(nextRec, limitMb),
@@ -322,8 +396,8 @@ export class LobbyManager extends DurableObject {
     }
 
     if (url.pathname === "/internal/ice-config/usage" && request.method === "POST") {
-      const accounts = await getMeteredAccounts(this.env);
-      const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env);
+      const accounts = await getMeteredAccounts(this.env, forceReload);
+      const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env, forceReload);
 
       const targetUser = String(body?.username || accounts[safeIdx].username || "").trim();
       const deltaBytes = Math.max(0, Number(body?.bytes) || 0);
@@ -698,22 +772,28 @@ export default {
     const url = new URL(request.url);
     const lobby = env.LOBBY_MANAGER.get(env.LOBBY_MANAGER.idFromName("global-lobby"));
 
-    if (url.pathname === "/ice-config" && request.method === "GET") {
+    if ((url.pathname === "/ice-config" || url.pathname === "/ice-config/reload") && request.method === "GET") {
+      const reloadNow = shouldForceReload(url) || url.pathname.endsWith("/reload");
       const query = new URLSearchParams();
       for (const k of ["account", "force"]) {
         if (url.searchParams.has(k)) query.set(k, url.searchParams.get(k));
       }
+      if (reloadNow) query.set("reload", "1");
       const qs = query.toString();
 
-      const response = await lobby.fetch(`https://lobby.internal/internal/ice-config${qs ? `?${qs}` : ""}`);
+      const internalPath = url.pathname.endsWith("/reload")
+        ? `/internal/ice-config/reload${qs ? `?${qs}` : ""}`
+        : `/internal/ice-config${qs ? `?${qs}` : ""}`;
+
+      const response = await lobby.fetch(`https://lobby.internal${internalPath}`);
       const rawBody = await response.text();
       if (!response.ok) return new Response(rawBody, { status: response.status, headers: { ...CORS_HEADERS } });
 
       try {
         const parsed = JSON.parse(rawBody);
-        const accounts = await getMeteredAccounts(env);
+        const accounts = await getMeteredAccounts(env, reloadNow);
         const activeAccount = accounts.find((a) => a.username === parsed.username) || accounts[0];
-        const realUsage = await fetchRealMeteredUsage(activeAccount);
+        const realUsage = await fetchRealMeteredUsage(activeAccount, reloadNow);
 
         if (realUsage) {
           Object.assign(parsed, {
@@ -731,7 +811,7 @@ export default {
 
     if ((url.pathname === "/ice-config/report-failure" || url.pathname === "/ice-config/usage") && request.method === "POST") {
       const textBody = await request.text();
-      const response = await lobby.fetch(new Request(`https://lobby.internal/internal${url.pathname}`, {
+      const response = await lobby.fetch(new Request(`https://lobby.internal/internal${url.pathname}${url.search}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: textBody
@@ -785,6 +865,7 @@ export default {
         "POST /matchmaking/find",
         "GET /game?room=CODIGO",
         "GET /ice-config",
+        "GET /ice-config/reload",
         "POST /ice-config/report-failure",
         "POST /ice-config/usage",
         "GET /health"
