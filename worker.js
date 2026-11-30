@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 
 const MAX_PLAYERS = 5;
+const EMPTY_ROOM_GRACE_MS = 20000; // 20s de tolerância entre criar a sala e conectar o WebSocket
 const ROOM_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const WIN_LINES = [
   [0, 1, 2],
@@ -63,11 +64,38 @@ export class LobbyManager extends DurableObject {
     });
   }
 
+  async pruneStaleRooms() {
+    const now = Date.now();
+    let changed = false;
+
+    for (const [code, room] of Object.entries(this.rooms)) {
+      if (!room || typeof room !== "object") {
+        delete this.rooms[code];
+        changed = true;
+        continue;
+      }
+
+      const players = Number(room.players) || 0;
+      const lastActivity = Number(room.updatedAt || room.createdAt || 0);
+
+      // Remove qualquer sala com 0 jogadores cujo tempo de conexão inicial já expirou
+      if (players <= 0 && now - lastActivity > EMPTY_ROOM_GRACE_MS) {
+        delete this.rooms[code];
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      await this.ctx.storage.put("rooms", this.rooms);
+    }
+  }
+
   async fetch(request) {
     await this.ready;
     const url = new URL(request.url);
 
     if (url.pathname === "/internal/room" && request.method === "GET") {
+      await this.pruneStaleRooms();
       const code = safeRoomName(url.searchParams.get("code")).toUpperCase();
       const room = this.rooms[code];
       return room ? json({ ok: true, room }) : json({ ok: false, error: "Sala não encontrada." }, 404);
@@ -88,17 +116,20 @@ export class LobbyManager extends DurableObject {
         ? Math.max(0, Math.min(MAX_PLAYERS, Math.floor(players)))
         : room.players;
       room.updatedAt = Date.now();
-      if (room.players === 0) {
+
+      if (room.players <= 0) {
         delete this.rooms[code];
       } else {
         room.status = room.players >= MAX_PLAYERS ? "full" : "waiting";
         this.rooms[code] = room;
       }
+
       await this.ctx.storage.put("rooms", this.rooms);
       return json({ ok: true });
     }
 
     if (url.pathname === "/rooms/create" && request.method === "POST") {
+      await this.pruneStaleRooms();
       const body = await readJson(request);
       const region = normalizeRegion(body?.region);
       const name = safeRoomName(body?.name) || "Partida ONY";
@@ -107,15 +138,22 @@ export class LobbyManager extends DurableObject {
     }
 
     if (url.pathname === "/rooms/list" && request.method === "GET") {
+      await this.pruneStaleRooms();
       const requestedRegion = url.searchParams.get("region");
       const region = requestedRegion ? normalizeRegion(requestedRegion) : null;
       const rooms = Object.values(this.rooms)
-        .filter((room) => room.players < MAX_PLAYERS && (!region || room.region === region))
+        .filter(
+          (room) =>
+            room.players > 0 &&
+            room.players < MAX_PLAYERS &&
+            (!region || room.region === region)
+        )
         .sort((a, b) => b.updatedAt - a.updatedAt);
       return json({ ok: true, rooms, maxPlayers: MAX_PLAYERS });
     }
 
     if (url.pathname === "/rooms/join" && request.method === "POST") {
+      await this.pruneStaleRooms();
       const body = await readJson(request);
       const code = safeRoomName(body?.code).toUpperCase();
       const room = this.rooms[code];
@@ -136,11 +174,18 @@ export class LobbyManager extends DurableObject {
     }
 
     if (url.pathname === "/matchmaking/find" && request.method === "POST") {
+      await this.pruneStaleRooms();
       const body = await readJson(request);
       const region = normalizeRegion(body?.region);
       const available = Object.values(this.rooms)
-        .filter((room) => room.region === region && room.players < MAX_PLAYERS)
+        .filter(
+          (room) =>
+            room.region === region &&
+            room.players > 0 &&
+            room.players < MAX_PLAYERS
+        )
         .sort((a, b) => a.players - b.players || b.updatedAt - a.updatedAt)[0];
+
       if (available) {
         return json({
           ok: true,
@@ -214,18 +259,26 @@ export class GameRoom extends DurableObject {
     return { x: 0, y: 0, z: 0, rotation: 0, micActive: false };
   }
 
+  getActiveSockets(excludeSocket = null) {
+    return this.ctx
+      .getWebSockets()
+      .filter((s) => s !== excludeSocket && s.readyState === 1);
+  }
+
   async fetch(request) {
     await this.ready;
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+      const aliveCount = this.getActiveSockets().length;
+      await this.updateLobbyCount(aliveCount);
       return json({
         ok: true,
         service: "ONY GameRoom",
-        players: this.ctx.getWebSockets().length,
+        players: aliveCount,
         maxPlayers: MAX_PLAYERS
       });
     }
 
-    const activeSockets = this.ctx.getWebSockets();
+    const activeSockets = this.getActiveSockets();
     if (activeSockets.length >= MAX_PLAYERS) {
       return new Response("Sala cheia. Limite de 5 jogadores.", { status: 409 });
     }
@@ -240,12 +293,14 @@ export class GameRoom extends DurableObject {
     server.serializeAttachment({ playerId, state });
     this.playerStates.set(playerId, state);
 
+    const totalPlayers = activeSockets.length + 1;
+
     this.send(server, {
       type: "welcome",
       id: playerId,
       serverTime: Date.now(),
       maxPlayers: MAX_PLAYERS,
-      players: activeSockets.length + 1
+      players: totalPlayers
     });
 
     for (const socket of activeSockets) {
@@ -260,13 +315,13 @@ export class GameRoom extends DurableObject {
         type: "playerJoined",
         id: playerId,
         ...state,
-        players: activeSockets.length + 1,
+        players: totalPlayers,
         maxPlayers: MAX_PLAYERS
       },
       server
     );
 
-    await this.updateLobbyCount(activeSockets.length + 1);
+    await this.updateLobbyCount(totalPlayers);
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -484,16 +539,21 @@ export class GameRoom extends DurableObject {
   async removePlayer(socket) {
     const attachment = socket.deserializeAttachment();
     const playerId = attachment?.playerId;
-    if (!playerId) return;
 
-    this.playerStates.delete(playerId);
-    this.tttPlayers.delete(playerId);
-    this.resetMatchIfNeeded();
-    await this.persistGameState();
+    if (playerId) {
+      this.playerStates.delete(playerId);
+      this.tttPlayers.delete(playerId);
+      this.resetMatchIfNeeded();
+      await this.persistGameState();
+    }
 
-    const remaining = Math.max(0, this.ctx.getWebSockets().length - 1);
-    this.broadcast({ type: "playerLeft", id: playerId, players: remaining }, socket);
-    this.broadcast({ type: "room-state", state: await this.getRoomSnapshot() }, socket);
+    const remaining = this.getActiveSockets(socket).length;
+
+    if (playerId && remaining > 0) {
+      this.broadcast({ type: "playerLeft", id: playerId, players: remaining }, socket);
+      this.broadcast({ type: "room-state", state: await this.getRoomSnapshot() }, socket);
+    }
+
     await this.updateLobbyCount(remaining);
   }
 
