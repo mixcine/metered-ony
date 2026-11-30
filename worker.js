@@ -18,16 +18,6 @@ const DEFAULT_METERED_CREDENTIAL = "ui23lTtzXzs+S9Iq";
 const DEFAULT_TURN_LIMIT_MB = 480;
 const BYTES_PER_MB = 1024 * 1024;
 
-const DEFAULT_PASTEFY_API_KEY =
-  "cGtzAjhCUnFoVVaC33USW3AkgrrP2ODpXT44eiopqVwDNMAfgvxzF7qQgtsb";
-const DEFAULT_PASTEFY_PASTE_ID = "fKPMN7uS";
-const DEFAULT_PASTEFY_PART_NAME = "matered-credenciais";
-
-let memoryAccountsCache = {
-  items: null,
-  expiresAt: 0
-};
-
 function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
@@ -69,87 +59,7 @@ async function readJson(request) {
   }
 }
 
-function parsePastefyAccounts(rawText) {
-  let data = typeof rawText === "string" ? JSON.parse(rawText) : rawText;
-
-  if (Array.isArray(data) && data[0]?.contents !== undefined) {
-    data = typeof data[0].contents === "string" ? JSON.parse(data[0].contents) : data[0].contents;
-  } else if (data && typeof data === "object" && !Array.isArray(data) && typeof data.contents === "string") {
-    data = JSON.parse(data.contents);
-  }
-
-  if (!Array.isArray(data) || data.length === 0) {
-    throw new Error("Lista de credenciais no Pastefy inválida ou vazia.");
-  }
-
-  const valid = data
-    .map((item, idx) => ({
-      label: String(item?.label || `Conta_${idx + 1}`),
-      username: String(item?.username || "").trim(),
-      credential: String(item?.credential || "").trim()
-    }))
-    .filter((acc) => acc.username && acc.credential);
-
-  if (valid.length === 0) {
-    throw new Error("Nenhuma credencial válida encontrada no Pastefy.");
-  }
-
-  return valid;
-}
-
-async function getMeteredAccounts(env) {
-  const now = Date.now();
-  if (memoryAccountsCache.items && memoryAccountsCache.items.length > 0 && now < memoryAccountsCache.expiresAt) {
-    return memoryAccountsCache.items;
-  }
-
-  const ttlSec = Math.max(30, Number(env.METERED_CACHE_SECONDS || 300) || 300);
-  const pastefyUrl = String(env.METERED_ACCOUNTS_URL || "").trim();
-
-  if (pastefyUrl) {
-    try {
-      const cache = caches.default;
-      const cacheKey = new Request(`https://cache.internal/pastefy-metered?u=${encodeURIComponent(pastefyUrl)}`);
-      const cachedResp = await cache.match(cacheKey);
-
-      if (cachedResp) {
-        const text = await cachedResp.text();
-        const parsed = parsePastefyAccounts(text);
-        memoryAccountsCache = { items: parsed, expiresAt: now + ttlSec * 1000 };
-        return parsed;
-      }
-
-      const resp = await fetch(pastefyUrl, {
-        headers: { "Accept": "application/json, text/plain;q=0.9" },
-        cf: { cacheTtl: ttlSec, cacheEverything: true }
-      });
-
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status} ao buscar Pastefy`);
-      }
-
-      const text = await resp.text();
-      const parsed = parsePastefyAccounts(text);
-
-      await cache.put(
-        cacheKey,
-        new Response(JSON.stringify(parsed), {
-          headers: {
-            "Content-Type": "application/json; charset=utf-8",
-            "Cache-Control": `public, max-age=${ttlSec}`
-          }
-        })
-      );
-
-      memoryAccountsCache = { items: parsed, expiresAt: now + ttlSec * 1000 };
-      return parsed;
-    } catch (_) {
-      if (memoryAccountsCache.items && memoryAccountsCache.items.length > 0) {
-        return memoryAccountsCache.items;
-      }
-    }
-  }
-
+function getMeteredAccounts(env) {
   return [
     {
       label: "Conta_1",
@@ -229,54 +139,6 @@ async function fetchRealMeteredUsage(env) {
   }
 }
 
-async function syncQuotaToPastefy(env, snapshot) {
-  const apiKey = String(env.PASTEFY_API_KEY || DEFAULT_PASTEFY_API_KEY).trim();
-  const pasteId = String(env.PASTEFY_PASTE_ID || DEFAULT_PASTEFY_PASTE_ID).trim();
-  const partName = String(env.PASTEFY_PART_NAME || DEFAULT_PASTEFY_PART_NAME).trim();
-
-  if (!apiKey || !pasteId) return;
-
-  const usedMb = Number(snapshot?.usedMb ?? 0);
-  const limitMb = Number(snapshot?.limitMb ?? DEFAULT_TURN_LIMIT_MB);
-  const remainingMb = Number(
-    snapshot?.remainingMb ?? Math.max(0, Number((limitMb - usedMb).toFixed(2)))
-  );
-
-  const payload = {
-    updatedAt: new Date().toISOString(),
-    source: snapshot?.source || "ice-config",
-    accountLabel: snapshot?.accountLabel || "Conta_1",
-    username: snapshot?.username || "",
-    usedMb,
-    remainingMb,
-    limitMb,
-    daysRemaining: Number(snapshot?.daysRemaining ?? 0),
-    exhausted: Boolean(snapshot?.exhausted)
-  };
-
-  const formatted = JSON.stringify(payload, null, 2);
-
-  try {
-    await fetch(`https://pastefy.app/api/v2/paste/${encodeURIComponent(pasteId)}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${apiKey}`
-      },
-      body: JSON.stringify({
-        title: "ONY Metered TURN Quota",
-        content: formatted,
-        parts: [
-          {
-            name: partName,
-            content: formatted
-          }
-        ]
-      })
-    });
-  } catch (_) {}
-}
-
 export class LobbyManager extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -337,7 +199,7 @@ export class LobbyManager extends DurableObject {
     const url = new URL(request.url);
 
     if (url.pathname === "/internal/ice-config" && request.method === "GET") {
-      const accounts = await getMeteredAccounts(this.env);
+      const accounts = getMeteredAccounts(this.env);
       const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env);
       const rawIdx = url.searchParams.get("account");
       const forceRefresh = url.searchParams.get("force") === "1";
@@ -376,7 +238,7 @@ export class LobbyManager extends DurableObject {
 
     if (url.pathname === "/internal/ice-config/report-failure" && request.method === "POST") {
       const body = await readJson(request);
-      const accounts = await getMeteredAccounts(this.env);
+      const accounts = getMeteredAccounts(this.env);
       const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env);
 
       const reportedUser = String(body?.username || accounts[safeIdx].username || "").trim();
@@ -451,7 +313,7 @@ export class LobbyManager extends DurableObject {
 
     if (url.pathname === "/internal/ice-config/usage" && request.method === "POST") {
       const body = await readJson(request);
-      const accounts = await getMeteredAccounts(this.env);
+      const accounts = getMeteredAccounts(this.env);
       const { safeIdx, limitMb, daysRemaining } = this.ensureTurnCycle(accounts, this.env);
 
       const targetUser = String(body?.username || accounts[safeIdx].username || "").trim();
@@ -1015,12 +877,6 @@ export default {
             parsed.exhausted = realUsage.exhausted;
           }
           finalBody = JSON.stringify(parsed);
-          ctx.waitUntil(
-            syncQuotaToPastefy(env, {
-              ...parsed,
-              source: realUsage ? "ice-config-real" : "ice-config"
-            })
-          );
         } catch (_) {}
       }
 
@@ -1040,12 +896,6 @@ export default {
         })
       );
       const rawBody = await response.text();
-      if (response.ok) {
-        try {
-          const parsed = JSON.parse(rawBody);
-          ctx.waitUntil(syncQuotaToPastefy(env, { ...parsed, source: "report-failure" }));
-        } catch (_) {}
-      }
       const headers = new Headers(response.headers);
       for (const [key, value] of Object.entries(cors)) {
         headers.set(key, value);
@@ -1062,12 +912,6 @@ export default {
         })
       );
       const rawBody = await response.text();
-      if (response.ok) {
-        try {
-          const parsed = JSON.parse(rawBody);
-          ctx.waitUntil(syncQuotaToPastefy(env, { ...parsed, source: "usage" }));
-        } catch (_) {}
-      }
       const headers = new Headers(response.headers);
       for (const [key, value] of Object.entries(cors)) {
         headers.set(key, value);
