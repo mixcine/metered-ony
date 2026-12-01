@@ -158,7 +158,10 @@ async function resolveIceConfiguration(env, { accountIndex = null, force = false
     const usedMb = usage?.usedMb ?? 0;
     const remainingMb = usage?.remainingMb ?? limitMb;
     const exhausted = usage?.exhausted ?? String(acc.status || "").toLowerCase() === "unavailable";
-    const working = !exhausted && Boolean(String(acc.username || "").trim()) && Boolean(String(acc.credential || acc.secretKey || "").trim());
+    const working =
+      !exhausted &&
+      Boolean(String(acc.username || "").trim()) &&
+      Boolean(String(acc.credential || acc.secretKey || "").trim());
 
     evaluated.push({
       index: i,
