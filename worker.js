@@ -158,6 +158,7 @@ async function resolveIceConfiguration(env, { accountIndex = null, force = false
     const usedMb = usage?.usedMb ?? 0;
     const remainingMb = usage?.remainingMb ?? limitMb;
     const exhausted = usage?.exhausted ?? String(acc.status || "").toLowerCase() === "unavailable";
+    const working = !exhausted && Boolean(String(acc.username || "").trim()) && Boolean(String(acc.credential || acc.secretKey || "").trim());
 
     evaluated.push({
       index: i,
@@ -169,15 +170,17 @@ async function resolveIceConfiguration(env, { accountIndex = null, force = false
       remainingMb,
       limitMb,
       reiniciaEm: computeNextResetIso(acc, nowMs),
-      exhausted
+      exhausted,
+      working,
+      status: working ? "active" : "unavailable"
     });
   }
 
   const chosen =
     typeof accountIndex === "number" && accountIndex >= 0 && accountIndex < evaluated.length
       ? evaluated[accountIndex]
-      : evaluated.find((item) => !item.exhausted && String(item.acc.status || "").toLowerCase() === "active") ||
-        evaluated.find((item) => !item.exhausted) ||
+      : evaluated.find((item) => item.working && String(item.acc.status || "").toLowerCase() === "active") ||
+        evaluated.find((item) => item.working) ||
         evaluated[0];
 
   const now = new Date(nowMs);
@@ -186,6 +189,8 @@ async function resolveIceConfiguration(env, { accountIndex = null, force = false
 
   return {
     ok: true,
+    working: chosen.working,
+    status: chosen.status,
     accountIndex: chosen.index,
     totalAccounts: evaluated.length,
     accountLabel: chosen.label,
@@ -619,7 +624,7 @@ export default {
         const accountIndex = idxParam !== null && idxParam !== "" ? Number(idxParam) : null;
         return json(await resolveIceConfiguration(env, { accountIndex, force }), 200, CORS_HEADERS);
       } catch (err) {
-        return json({ ok: false, error: err.message || "Falha ao obter ICE config" }, 502, CORS_HEADERS);
+        return json({ ok: false, working: false, status: "error", error: err.message || "Falha ao obter ICE config" }, 502, CORS_HEADERS);
       }
     }
 
@@ -629,8 +634,11 @@ export default {
         return json(
           {
             ok: true,
+            working: cfg.working,
+            status: cfg.status,
             activeIndex: cfg.accountIndex,
             accountLabel: cfg.accountLabel,
+            username: cfg.username,
             usedMb: cfg.usedMb,
             remainingMb: cfg.remainingMb,
             limitMb: cfg.limitMb,
@@ -642,7 +650,7 @@ export default {
           CORS_HEADERS
         );
       } catch (err) {
-        return json({ ok: false, error: err.message || "Falha ao consultar uso TURN" }, 502, CORS_HEADERS);
+        return json({ ok: false, working: false, status: "error", error: err.message || "Falha ao consultar uso TURN" }, 502, CORS_HEADERS);
       }
     }
 
@@ -657,7 +665,7 @@ export default {
         const nextIdx = accounts.length > 1 ? (failedIdx + 1) % accounts.length : 0;
         return json(await resolveIceConfiguration(env, { accountIndex: nextIdx, force: false }), 200, CORS_HEADERS);
       } catch (err) {
-        return json({ ok: false, error: err.message || "Falha ao rotacionar conta TURN" }, 502, CORS_HEADERS);
+        return json({ ok: false, working: false, status: "error", error: err.message || "Falha ao rotacionar conta TURN" }, 502, CORS_HEADERS);
       }
     }
 
