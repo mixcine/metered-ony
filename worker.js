@@ -1,4 +1,3 @@
-
 import { DurableObject } from "cloudflare:workers";
 
 const CORS_HEADERS = {
@@ -6,6 +5,29 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type"
 };
+
+const DEFAULT_PASTE_ID = "DvqI7epF";
+
+const FALLBACK_ACCOUNTS = [
+  {
+    dominio: "mixslot.metered.live",
+    secretKey: "ZpijjiWvd_ElvnACkc7Roc9LJI3wOool_F2VFUugnJXJgc1Q",
+    username: "d7556ac83ebc9a99197752a6",
+    credential: "M2r1Fyw5ycGcptTC",
+    acc_t: "hatonij425@bankours.com",
+    status: "unavailable",
+    reiniciaEm: "2026-12-01"
+  },
+  {
+    dominio: "onybye.metered.live",
+    secretKey: "4PtKDYT3ZR5iNuaUeQqtWbEkRxOY-_UXe7cZJty-SaDP5_31",
+    username: "4403ddf2b9dcc48f918e5804",
+    credential: "3XidVPUFSG5DU/rf",
+    acc_t: "aaa@aaa",
+    status: "active",
+    reiniciaEm: "2026-12-01"
+  }
+];
 
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -35,7 +57,6 @@ export class LobbyManager extends DurableObject {
     const url = new URL(request.url);
     let rooms = (await this.ctx.storage.get("rooms")) || {};
 
-    // Remove salas inativas há mais de 30 minutos
     const now = Date.now();
     let changed = false;
     for (const [code, room] of Object.entries(rooms)) {
@@ -48,7 +69,6 @@ export class LobbyManager extends DurableObject {
       await this.ctx.storage.put("rooms", rooms);
     }
 
-    // POST /rooms/create
     if (url.pathname === "/rooms/create" && request.method === "POST") {
       let body = {};
       try {
@@ -70,7 +90,6 @@ export class LobbyManager extends DurableObject {
       return jsonResponse({ ok: true, room: rooms[code] });
     }
 
-    // GET /rooms/list?region=BR
     if (url.pathname === "/rooms/list" && request.method === "GET") {
       const region = (url.searchParams.get("region") || "").toUpperCase();
       let list = Object.values(rooms);
@@ -80,7 +99,6 @@ export class LobbyManager extends DurableObject {
       return jsonResponse({ ok: true, rooms: list });
     }
 
-    // POST /rooms/join
     if (url.pathname === "/rooms/join" && request.method === "POST") {
       let body = {};
       try {
@@ -105,7 +123,6 @@ export class LobbyManager extends DurableObject {
       return jsonResponse({ ok: true, room });
     }
 
-    // POST /matchmaking/find
     if (url.pathname === "/matchmaking/find" && request.method === "POST") {
       let body = {};
       try {
@@ -144,7 +161,7 @@ export class LobbyManager extends DurableObject {
 }
 
 // ==========================================
-// 2. GAME ROOM (Multiplayer WebSocket)
+// 2. GAME ROOM (WebSocket + Sinalização de Voz)
 // ==========================================
 export class GameRoom extends DurableObject {
   constructor(ctx, env) {
@@ -192,6 +209,19 @@ export class GameRoom extends DurableObject {
     });
   }
 
+  sendToPlayer(targetId, payload) {
+    const message = typeof payload === "string" ? payload : JSON.stringify(payload);
+    for (const socket of this.ctx.getWebSockets()) {
+      const tags = this.ctx.getTags(socket);
+      if (tags[0] === targetId) {
+        try {
+          socket.send(message);
+        } catch {}
+        break;
+      }
+    }
+  }
+
   webSocketMessage(socket, message) {
     let data;
     try {
@@ -206,7 +236,7 @@ export class GameRoom extends DurableObject {
 
     const tags = this.ctx.getTags(socket);
     const playerId = tags[0];
-    if (!playerId || !data) return;
+    if (!playerId || !data || typeof data.type !== "string") return;
 
     if (data.type === "move") {
       const x = Number(data.x);
@@ -229,6 +259,29 @@ export class GameRoom extends DurableObject {
         z,
         rotation
       }, socket);
+      return;
+    }
+
+    if (
+      data.type === "voice-join" ||
+      data.type === "voice-leave" ||
+      data.type === "voice-offer" ||
+      data.type === "voice-answer" ||
+      data.type === "voice-ice"
+    ) {
+      const outgoing = {
+        type: data.type,
+        from: playerId,
+        offer: data.offer || null,
+        answer: data.answer || null,
+        candidate: data.candidate || null
+      };
+
+      if (data.to) {
+        this.sendToPlayer(String(data.to), outgoing);
+      } else {
+        this.broadcast(outgoing, socket);
+      }
     }
   }
 
@@ -237,10 +290,8 @@ export class GameRoom extends DurableObject {
     const playerId = tags[0];
     if (!playerId) return;
 
-    this.broadcast({
-      type: "playerLeft",
-      id: playerId
-    }, socket);
+    this.broadcast({ type: "playerLeft", id: playerId }, socket);
+    this.broadcast({ type: "voice-leave", from: playerId }, socket);
   }
 
   webSocketError(socket) {
@@ -248,10 +299,8 @@ export class GameRoom extends DurableObject {
     const playerId = tags[0];
     if (!playerId) return;
 
-    this.broadcast({
-      type: "playerLeft",
-      id: playerId
-    }, socket);
+    this.broadcast({ type: "playerLeft", id: playerId }, socket);
+    this.broadcast({ type: "voice-leave", from: playerId }, socket);
   }
 
   broadcast(data, exceptSocket = null) {
@@ -266,33 +315,71 @@ export class GameRoom extends DurableObject {
 }
 
 // ==========================================
-// 3. AUXILIAR ICE / TURN (Pastefy)
+// 3. METERED / PASTEFY (DvqI7epF)
 // ==========================================
-async function getIceConfig(env) {
-  const fallback = [{ urls: "stun:stun.l.google.com:19302" }];
-  if (!env.METERED_ACCOUNTS_URL) {
-    return { ok: true, iceServers: fallback, activeIndex: 0 };
+function buildIceServers(acc) {
+  if (!acc || !acc.dominio) {
+    return [{ urls: "stun:stun.l.google.com:19302" }];
   }
 
+  const servers = [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: `stun:${acc.dominio}:80` }
+  ];
+
+  if (acc.username && acc.credential) {
+    servers.push({
+      urls: [
+        `turn:${acc.dominio}:80?transport=udp`,
+        `turn:${acc.dominio}:80?transport=tcp`,
+        `turn:${acc.dominio}:443?transport=tcp`
+      ],
+      username: acc.username,
+      credential: acc.credential
+    });
+  }
+
+  return servers;
+}
+
+async function loadAccounts(env) {
+  const pasteId = env.PASTEFY_PASTE_ID || DEFAULT_PASTE_ID;
+  const url = `https://pastefy.app/${pasteId}/raw`;
+  const cacheSeconds = Number(env.METERED_CACHE_SECONDS) || 300;
+
   try {
-    const cacheSeconds = Number(env.METERED_CACHE_SECONDS) || 300;
-    const res = await fetch(env.METERED_ACCOUNTS_URL, {
+    const res = await fetch(url, {
       cf: { cacheTtl: cacheSeconds, cacheEverything: true }
     });
-    const raw = await res.json();
-    const accounts = Array.isArray(raw) ? raw : (raw.accounts || []);
-    const index = Number(env.ACTIVE_TURN_INDEX) || 0;
-    const current = accounts[index] || accounts[0];
-
-    if (current && current.iceServers) {
-      return { ok: true, iceServers: current.iceServers, activeIndex: index };
-    }
-    if (Array.isArray(raw) && raw[0]?.urls) {
-      return { ok: true, iceServers: raw, activeIndex: index };
+    const parsed = await res.json();
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return { pasteId, accounts: parsed };
     }
   } catch {}
 
-  return { ok: true, iceServers: fallback, activeIndex: 0 };
+  return { pasteId, accounts: FALLBACK_ACCOUNTS };
+}
+
+async function getActiveAccountConfig(env) {
+  const { pasteId, accounts } = await loadAccounts(env);
+
+  let idx = accounts.findIndex((a) => a.status === "active");
+  if (idx === -1) {
+    const envIdx = Number(env.ACTIVE_TURN_INDEX);
+    idx = Number.isInteger(envIdx) && accounts[envIdx] ? envIdx : 0;
+  }
+
+  const chosen = accounts[idx] || accounts[0];
+
+  return {
+    ok: true,
+    pasteId,
+    activeIndex: idx,
+    domain: chosen.dominio,
+    status: chosen.status,
+    reiniciaEm: chosen.reiniciaEm,
+    iceServers: buildIceServers(chosen)
+  };
 }
 
 // ==========================================
@@ -306,21 +393,24 @@ export default {
 
     const url = new URL(request.url);
 
-    // Health check
     if (url.pathname === "/health") {
       return jsonResponse({ ok: true, status: "healthy", timestamp: Date.now() });
     }
 
-    // ICE / TURN Config
     if (url.pathname === "/ice-config" && request.method === "GET") {
-      const config = await getIceConfig(env);
+      const config = await getActiveAccountConfig(env);
       return jsonResponse(config);
     }
 
     if (url.pathname === "/ice-config/status" && request.method === "POST") {
+      const { pasteId, accounts } = await loadAccounts(env);
+      const active = accounts.find((a) => a.status === "active") || accounts[0];
       return jsonResponse({
         ok: true,
-        activeIndex: Number(env.ACTIVE_TURN_INDEX) || 0,
+        pasteId,
+        domain: active?.dominio || null,
+        status: active?.status || null,
+        reiniciaEm: active?.reiniciaEm || null,
         quotaMb: Number(env.TURN_QUOTA_MB) || 480,
         resetDays: Number(env.TURN_RESET_DAYS) || 30
       });
@@ -330,7 +420,6 @@ export default {
       return jsonResponse({ ok: true, reported: true });
     }
 
-    // Lobby e Matchmaking
     if (
       url.pathname.startsWith("/rooms/") ||
       url.pathname === "/matchmaking/find"
@@ -340,7 +429,6 @@ export default {
       return lobby.fetch(request);
     }
 
-    // Sala WebSocket
     if (url.pathname === "/game") {
       if (request.headers.get("Upgrade") !== "websocket") {
         return new Response(
