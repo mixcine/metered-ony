@@ -350,11 +350,13 @@ export class LobbyManager extends DurableObject {
     await this.ctx.storage.put("rooms", this.rooms);
   }
 
-  async createRoom({ region, name }) {
-    let code;
-    do {
-      code = makeRoomCode();
-    } while (this.rooms[code]);
+  async createRoom({ region, name, code: customCode = "" }) {
+    let code = normalizeCode(customCode);
+    if (!code) {
+      do {
+        code = makeRoomCode();
+      } while (this.rooms[code]);
+    }
 
     const now = Date.now();
     this.rooms[code] = {
@@ -380,7 +382,12 @@ export class LobbyManager extends DurableObject {
 
     if (pathname === "/internal/room" && request.method === "GET") {
       const code = normalizeCode(url.searchParams.get("code"));
-      const room = this.rooms[code];
+      const region = normalizeRegion(url.searchParams.get("region"));
+      let room = this.rooms[code];
+      if (!room && code) {
+        await this.createRoom({ region, name: `Sala ${code}`, code });
+        room = this.rooms[code];
+      }
       return room
         ? json({ ok: true, room })
         : json({ ok: false, error: "Sala não encontrada." }, 404);
@@ -390,23 +397,33 @@ export class LobbyManager extends DurableObject {
       if (!body || typeof body.code !== "string") {
         return json({ error: "Dados inválidos." }, 400);
       }
-      const code = body.code.toUpperCase();
-      const room = this.rooms[code];
-      if (!room) {
-        return json({ error: "Sala não encontrada." }, 404);
-      }
-
+      const code = normalizeCode(body.code);
       const players = Number(body.players);
-      room.players = Number.isFinite(players)
+      const safePlayers = Number.isFinite(players)
         ? Math.max(0, Math.min(MAX_PLAYERS, Math.floor(players)))
-        : room.players;
-      room.updatedAt = Date.now();
+        : 0;
 
-      if (room.players === 0) {
-        delete this.rooms[code];
-      } else {
-        room.status = room.players >= MAX_PLAYERS ? "full" : "waiting";
-        this.rooms[code] = room;
+      if (!this.rooms[code] && safePlayers > 0) {
+        this.rooms[code] = {
+          code,
+          name: `Sala ${code}`,
+          region: normalizeRegion(body.region),
+          players: safePlayers,
+          maxPlayers: MAX_PLAYERS,
+          status: safePlayers >= MAX_PLAYERS ? "full" : "waiting",
+          createdAt: Date.now(),
+          updatedAt: Date.now()
+        };
+      } else if (this.rooms[code]) {
+        const room = this.rooms[code];
+        room.players = safePlayers;
+        room.updatedAt = Date.now();
+        if (room.players === 0) {
+          delete this.rooms[code];
+        } else {
+          room.status = room.players >= MAX_PLAYERS ? "full" : "waiting";
+          this.rooms[code] = room;
+        }
       }
 
       await this.saveRooms();
@@ -432,9 +449,14 @@ export class LobbyManager extends DurableObject {
 
     if (pathname === "/rooms/join" && request.method === "POST") {
       const code = normalizeCode(body?.code);
-      const room = this.rooms[code];
+      const region = normalizeRegion(body?.region);
+      let room = this.rooms[code];
       if (!room) {
-        return json({ ok: false, error: "Código de sala inválido." }, 404);
+        if (!code) {
+          return json({ ok: false, error: "Código de sala inválido." }, 404);
+        }
+        await this.createRoom({ region, name: `Sala ${code}`, code });
+        room = this.rooms[code];
       }
       if (room.players >= MAX_PLAYERS) {
         return json({ ok: false, error: "Esta sala está cheia." }, 409);
@@ -453,7 +475,7 @@ export class LobbyManager extends DurableObject {
       const region = normalizeRegion(body?.region);
       const available = Object.values(this.rooms)
         .filter((room) => room.region === region && room.players < MAX_PLAYERS)
-        .sort((a, b) => a.players - b.players || b.updatedAt - a.updatedAt)[0];
+        .sort((a, b) => b.players - a.players || b.updatedAt - a.updatedAt)[0];
 
       if (available) {
         return json({
@@ -765,7 +787,8 @@ export class GameRoom extends DurableObject {
     this.tttPlayers.delete(playerId);
     this.resetMatchState();
 
-    const remaining = Math.max(0, this.ctx.getWebSockets().length - 1);
+    const remainingSockets = this.ctx.getWebSockets().filter((s) => s !== socket);
+    const remaining = remainingSockets.length;
     this.broadcast({ type: "playerLeft", id: playerId, players: remaining }, socket);
     await this.syncMatchState(socket);
     await this.updateLobbyCount(remaining);
@@ -901,16 +924,16 @@ export default {
         return new Response("Código da sala obrigatório.", { status: 400 });
       }
 
+      const requestedRegion = normalizeRegion(url.searchParams.get("region"));
       const roomResponse = await lobby.fetch(
-        `https://lobby.internal/internal/room?code=${encodeURIComponent(code)}`
+        `https://lobby.internal/internal/room?code=${encodeURIComponent(code)}&region=${encodeURIComponent(requestedRegion)}`
       );
       if (!roomResponse.ok) {
         return new Response("Sala não encontrada.", { status: 404 });
       }
 
       const { room } = await roomResponse.json();
-      const requestedRegion = url.searchParams.get("region");
-      if (requestedRegion && normalizeRegion(requestedRegion) !== room.region) {
+      if (url.searchParams.get("region") && requestedRegion !== room.region) {
         return new Response("A região não corresponde à sala.", { status: 400 });
       }
 
