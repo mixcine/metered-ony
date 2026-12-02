@@ -1,8 +1,9 @@
+
 {
-  "name": "meu-game-server",
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "metered-ony",
   "main": "worker.js",
   "compatibility_date": "2026-09-03",
-
   "durable_objects": {
     "bindings": [
       {
@@ -11,11 +12,14 @@
       }
     ]
   },
-
   "exports": {
     "GameRoom": {
       "type": "durable-object",
       "storage": "sqlite"
+    },
+    "LobbyManager": {
+      "type": "durable-object",
+      "state": "deleted"
     }
   }
 }
