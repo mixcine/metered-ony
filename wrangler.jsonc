@@ -1,1 +1,35 @@
-
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "metered-ony",
+  "main": "worker.js",
+  "compatibility_date": "2026-01-01",
+  "vars": {
+    "ACTIVE_TURN_INDEX": "0",
+    "METERED_ACCOUNTS_URL": "https://pastefy.app/9C3c3XpX/raw",
+    "METERED_CACHE_SECONDS": "300",
+    "PASTEFY_PASTE_ID": "fKPMN7uS",
+    "TURN_QUOTA_MB": "480",
+    "TURN_RESET_DAYS": "30"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "GAME_ROOM",
+        "class_name": "GameRoom"
+      },
+      {
+        "name": "LOBBY_MANAGER",
+        "class_name": "LobbyManager"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "GameRoom",
+        "LobbyManager"
+      ]
+    }
+  ]
+}
