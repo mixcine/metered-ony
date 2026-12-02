@@ -1,9 +1,12 @@
+
 import { DurableObject } from "cloudflare:workers";
 
 export class GameRoom extends DurableObject {
 
   constructor(ctx, env) {
     super(ctx, env);
+    this.ctx = ctx;
+    this.env = env;
   }
 
   async fetch(request) {
@@ -12,28 +15,27 @@ export class GameRoom extends DurableObject {
     }
 
     const pair = new WebSocketPair();
-
     const client = pair[0];
     const server = pair[1];
 
     const playerId = crypto.randomUUID();
 
-    // Aceita o WebSocket usando o modo Hibernation
+    // Aceita WebSocket com Hibernation
     this.ctx.acceptWebSocket(server, [playerId]);
 
-    // Envia o ID para o jogador
+    // Envia identificação
     server.send(JSON.stringify({
       type: "welcome",
       id: playerId
     }));
 
-    // Informa aos jogadores existentes que um novo jogador entrou
+    // Informa entrada aos jogadores existentes
     this.broadcast({
       type: "playerJoined",
       id: playerId
     }, server);
 
-    // Envia ao novo jogador os jogadores que já estavam na sala
+    // Envia jogadores que já estavam conectados
     for (const socket of this.ctx.getWebSockets()) {
       if (socket === server) continue;
 
@@ -54,11 +56,14 @@ export class GameRoom extends DurableObject {
   }
 
   webSocketMessage(socket, message) {
-
     let data;
 
     try {
-      data = JSON.parse(message);
+      data = JSON.parse(
+        typeof message === "string"
+          ? message
+          : new TextDecoder().decode(message)
+      );
     } catch {
       return;
     }
@@ -66,26 +71,33 @@ export class GameRoom extends DurableObject {
     const tags = this.ctx.getTags(socket);
     const playerId = tags[0];
 
-    if (!playerId) return;
+    if (!playerId || !data) return;
 
-    // Movimento do jogador
     if (data.type === "move") {
+      const x = Number(data.x);
+      const y = Number(data.y);
+      const z = Number(data.z);
+      const rotation = Number(data.rotation);
 
-      const update = JSON.stringify({
+      if (
+        !Number.isFinite(x) ||
+        !Number.isFinite(y) ||
+        !Number.isFinite(z) ||
+        !Number.isFinite(rotation)
+      ) return;
+
+      this.broadcast({
         type: "playerMove",
         id: playerId,
-        x: Number(data.x) || 0,
-        y: Number(data.y) || 0,
-        z: Number(data.z) || 0,
-        rotation: Number(data.rotation) || 0
-      });
-
-      this.broadcast(update, socket);
+        x,
+        y,
+        z,
+        rotation
+      }, socket);
     }
   }
 
   webSocketClose(socket) {
-
     const tags = this.ctx.getTags(socket);
     const playerId = tags[0];
 
@@ -110,35 +122,28 @@ export class GameRoom extends DurableObject {
   }
 
   broadcast(data, exceptSocket = null) {
-
     const message =
       typeof data === "string"
         ? data
         : JSON.stringify(data);
 
     for (const socket of this.ctx.getWebSockets()) {
-
       if (socket === exceptSocket) continue;
 
       try {
         socket.send(message);
       } catch {
-        // Ignora conexões que já foram encerradas
+        // Conexão encerrada
       }
     }
   }
 }
 
-
 export default {
-
   async fetch(request, env) {
-
     const url = new URL(request.url);
 
-    // Endpoint do multiplayer
     if (url.pathname === "/game") {
-
       if (request.headers.get("Upgrade") !== "websocket") {
         return new Response(
           "O servidor multiplayer está online. Use WebSocket.",
@@ -146,17 +151,12 @@ export default {
         );
       }
 
-      // Uma sala fixa inicialmente.
-      // Depois vamos criar várias salas.
       const id = env.GAME_ROOM.idFromName("GAME-ROOM-001");
-
       const room = env.GAME_ROOM.get(id);
 
       return room.fetch(request);
     }
 
-    return new Response(
-      "🎮 Servidor multiplayer online!"
-    );
+    return new Response("Servidor multiplayer online!");
   }
 };
