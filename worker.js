@@ -13,8 +13,8 @@ const WIN_LINES = [
   [2, 4, 6]
 ];
 
-const DEFAULT_PASTEFY_ACCOUNTS_URL = "https://pastefy.app/fKPMN7uS/raw";
-const DEFAULT_PASTEFY_PASTE_ID = "fKPMN7uS";
+const DEFAULT_PASTEFY_FOLDER_ID = "DvqI7epF";
+const DEFAULT_PASTEFY_ACCOUNTS_URL = `https://pastefy.app/api/v2/folder/${DEFAULT_PASTEFY_FOLDER_ID}`;
 const DEFAULT_PASTEFY_API_KEY = "azDU9ymipfLylrMeESJn0jna3WptNUwNBv25Nxt5mxK6FVyY4KtB9G9c59Z5";
 
 const SIGNAL_TYPES = new Set(["webrtcSignal", "rtc-offer", "rtc-answer", "rtc-ice"]);
@@ -89,16 +89,24 @@ function getLobbyStub(env) {
 }
 
 function getPastefyConfig(env) {
-  const url = String(env.METERED_ACCOUNTS_URL || DEFAULT_PASTEFY_ACCOUNTS_URL).trim();
+  const folderId = String(env.PASTEFY_FOLDER_ID || DEFAULT_PASTEFY_FOLDER_ID).trim();
+  const url = String(
+    env.METERED_ACCOUNTS_URL || `https://pastefy.app/api/v2/folder/${folderId}` || DEFAULT_PASTEFY_ACCOUNTS_URL
+  ).trim();
   const apiKey = String(env.PASTEFY_API_KEY || DEFAULT_PASTEFY_API_KEY).trim();
-  const match = url.match(/pastefy\.app\/([a-zA-Z0-9_-]+)/);
+
+  const folderMatch = url.match(/\/folder\/([a-zA-Z0-9_-]+)/);
+  const directMatch = url.match(/pastefy\.app\/([a-zA-Z0-9_-]+)/);
+
   const pasteId = env.PASTEFY_PASTE_ID
     ? String(env.PASTEFY_PASTE_ID).trim()
-    : match
-      ? match[1]
-      : DEFAULT_PASTEFY_PASTE_ID;
+    : folderMatch
+      ? folderMatch[1]
+      : directMatch
+        ? directMatch[1]
+        : folderId;
 
-  return { url, apiKey, pasteId };
+  return { url, apiKey, pasteId, folderId };
 }
 
 function clearMeteredCache(pastefyUrl) {
@@ -120,14 +128,30 @@ function isAccountUsable(acc, todayIso) {
   return false;
 }
 
-function parsePastefyAccounts(rawText) {
+function extractPastefyArray(rawText) {
   let data = typeof rawText === "string" ? JSON.parse(rawText) : rawText;
 
-  if (Array.isArray(data) && data[0]?.contents !== undefined) {
-    data = typeof data[0].contents === "string" ? JSON.parse(data[0].contents) : data[0].contents;
-  } else if (data && typeof data === "object" && !Array.isArray(data) && typeof data.contents === "string") {
-    data = JSON.parse(data.contents);
+  if (data && typeof data === "object" && !Array.isArray(data)) {
+    if (typeof data.contents === "string") {
+      data = JSON.parse(data.contents);
+    } else if (Array.isArray(data.pastes)) {
+      data = data.pastes;
+    } else if (data.folder && Array.isArray(data.folder.pastes)) {
+      data = data.folder.pastes;
+    } else if (data.data) {
+      data = typeof data.data === "string" ? JSON.parse(data.data) : data.data;
+    }
   }
+
+  if (Array.isArray(data) && data.length > 0 && data[0]?.contents !== undefined) {
+    data = typeof data[0].contents === "string" ? JSON.parse(data[0].contents) : data[0].contents;
+  }
+
+  return data;
+}
+
+function parsePastefyAccounts(rawText) {
+  const data = extractPastefyArray(rawText);
 
   if (!Array.isArray(data) || data.length === 0) {
     throw new Error("Lista de credenciais no Pastefy inválida ou vazia.");
@@ -135,10 +159,12 @@ function parsePastefyAccounts(rawText) {
 
   const valid = data
     .map((item, idx) => {
-      const dominio = String(item?.dominio || "").trim();
+      const dominio = String(item?.dominio || item?.domain || "").trim();
+      const secretKey = String(item?.secretKey || "").trim();
       return {
         label: String(item?.label || dominio || `Conta_${idx + 1}`).trim(),
         dominio,
+        secretKey,
         username: String(item?.username || "").trim(),
         credential: String(item?.credential || "").trim(),
         status: String(item?.status || "").trim(),
@@ -231,7 +257,8 @@ async function updatePastefyAccount(env, { username, dominio, patch }) {
 
   const pastePayload = await getResp.json();
   const rawContent = pastePayload?.paste?.content ?? pastePayload?.content ?? "[]";
-  const accounts = typeof rawContent === "string" ? JSON.parse(rawContent) : rawContent;
+  const parsedContent = typeof rawContent === "string" ? JSON.parse(rawContent) : rawContent;
+  const accounts = Array.isArray(parsedContent) ? parsedContent : extractPastefyArray(parsedContent);
 
   if (!Array.isArray(accounts)) {
     throw new Error("Conteúdo do paste não é um array JSON.");
@@ -240,7 +267,7 @@ async function updatePastefyAccount(env, { username, dominio, patch }) {
   const targetIndex = accounts.findIndex(
     (acc) =>
       (username && String(acc?.username || "").trim() === username) ||
-      (dominio && String(acc?.dominio || "").trim() === dominio)
+      (dominio && String(acc?.dominio || acc?.domain || "").trim() === dominio)
   );
 
   if (targetIndex === -1) {
@@ -901,7 +928,7 @@ export default {
       });
     }
 
-    return jsonCors({
+    return json({
       ok: true,
       service: "ONY Multiplayer Server",
       endpoints: [
