@@ -8,27 +8,6 @@ const CORS_HEADERS = {
 
 const DEFAULT_PASTE_ID = "DvqI7epF";
 
-const FALLBACK_ACCOUNTS = [
-  {
-    dominio: "mixslot.metered.live",
-    secretKey: "ZpijjiWvd_ElvnACkc7Roc9LJI3wOool_F2VFUugnJXJgc1Q",
-    username: "d7556ac83ebc9a99197752a6",
-    credential: "M2r1Fyw5ycGcptTC",
-    acc_t: "hatonij425@bankours.com",
-    status: "unavailable",
-    reiniciaEm: "2026-12-01"
-  },
-  {
-    dominio: "onybye.metered.live",
-    secretKey: "4PtKDYT3ZR5iNuaUeQqtWbEkRxOY-_UXe7cZJty-SaDP5_31",
-    username: "4403ddf2b9dcc48f918e5804",
-    credential: "3XidVPUFSG5DU/rf",
-    acc_t: "aaa@aaa",
-    status: "active",
-    reiniciaEm: "2026-12-01"
-  }
-];
-
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -315,70 +294,53 @@ export class GameRoom extends DurableObject {
 }
 
 // ==========================================
-// 3. METERED / PASTEFY (DvqI7epF)
+// 3. METERED / PASTEFY (100% do Pastefy)
 // ==========================================
-function buildIceServers(acc) {
-  if (!acc || !acc.dominio) {
-    return [{ urls: "stun:stun.l.google.com:19302" }];
-  }
-
-  const servers = [
-    { urls: "stun:stun.l.google.com:19302" },
-    { urls: `stun:${acc.dominio}:80` }
-  ];
-
-  if (acc.username && acc.credential) {
-    servers.push({
-      urls: [
-        `turn:${acc.dominio}:80?transport=udp`,
-        `turn:${acc.dominio}:80?transport=tcp`,
-        `turn:${acc.dominio}:443?transport=tcp`
-      ],
-      username: acc.username,
-      credential: acc.credential
-    });
-  }
-
-  return servers;
-}
-
-async function loadAccounts(env) {
+async function loadAccountsFromPastefy(env) {
   const pasteId = env.PASTEFY_PASTE_ID || DEFAULT_PASTE_ID;
-  const url = `https://pastefy.app/${pasteId}/raw`;
+  const url = env.METERED_ACCOUNTS_URL || `https://pastefy.app/${pasteId}/raw`;
   const cacheSeconds = Number(env.METERED_CACHE_SECONDS) || 300;
 
-  try {
-    const res = await fetch(url, {
-      cf: { cacheTtl: cacheSeconds, cacheEverything: true }
-    });
-    const parsed = await res.json();
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      return { pasteId, accounts: parsed };
-    }
-  } catch {}
+  const res = await fetch(url, {
+    cf: { cacheTtl: cacheSeconds, cacheEverything: true }
+  });
 
-  return { pasteId, accounts: FALLBACK_ACCOUNTS };
+  if (!res.ok) {
+    throw new Error(`Falha ao buscar Pastefy: HTTP ${res.status}`);
+  }
+
+  const parsed = await res.json();
+  const accounts = Array.isArray(parsed) ? parsed : (parsed.accounts || []);
+
+  if (!Array.isArray(accounts) || accounts.length === 0) {
+    throw new Error("Nenhuma conta encontrada no Pastefy");
+  }
+
+  return { pasteId, accounts };
 }
 
 async function getActiveAccountConfig(env) {
-  const { pasteId, accounts } = await loadAccounts(env);
+  const { pasteId, accounts } = await loadAccountsFromPastefy(env);
 
-  let idx = accounts.findIndex((a) => a.status === "active");
+  let idx = accounts.findIndex((a) => a && a.status === "active");
   if (idx === -1) {
     const envIdx = Number(env.ACTIVE_TURN_INDEX);
     idx = Number.isInteger(envIdx) && accounts[envIdx] ? envIdx : 0;
   }
 
-  const chosen = accounts[idx] || accounts[0];
+  const chosen = accounts[idx];
 
   return {
     ok: true,
     pasteId,
     activeIndex: idx,
-    domain: chosen.dominio,
+    dominio: chosen.dominio,
+    secretKey: chosen.secretKey,
+    username: chosen.username,
+    credential: chosen.credential,
+    acc_t: chosen.acc_t,
     status: chosen.status,
-    reiniciaEm: chosen.reiniciaEm,
-    iceServers: buildIceServers(chosen)
+    reiniciaEm: chosen.reiniciaEm
   };
 }
 
@@ -398,22 +360,36 @@ export default {
     }
 
     if (url.pathname === "/ice-config" && request.method === "GET") {
-      const config = await getActiveAccountConfig(env);
-      return jsonResponse(config);
+      try {
+        const config = await getActiveAccountConfig(env);
+        return jsonResponse(config);
+      } catch (err) {
+        return jsonResponse(
+          { ok: false, error: err && err.message ? err.message : "Erro no Pastefy" },
+          502
+        );
+      }
     }
 
     if (url.pathname === "/ice-config/status" && request.method === "POST") {
-      const { pasteId, accounts } = await loadAccounts(env);
-      const active = accounts.find((a) => a.status === "active") || accounts[0];
-      return jsonResponse({
-        ok: true,
-        pasteId,
-        domain: active?.dominio || null,
-        status: active?.status || null,
-        reiniciaEm: active?.reiniciaEm || null,
-        quotaMb: Number(env.TURN_QUOTA_MB) || 480,
-        resetDays: Number(env.TURN_RESET_DAYS) || 30
-      });
+      try {
+        const { pasteId, accounts } = await loadAccountsFromPastefy(env);
+        const active = accounts.find((a) => a && a.status === "active") || accounts[0];
+        return jsonResponse({
+          ok: true,
+          pasteId,
+          dominio: active?.dominio || null,
+          status: active?.status || null,
+          reiniciaEm: active?.reiniciaEm || null,
+          quotaMb: Number(env.TURN_QUOTA_MB) || 480,
+          resetDays: Number(env.TURN_RESET_DAYS) || 30
+        });
+      } catch (err) {
+        return jsonResponse(
+          { ok: false, error: err && err.message ? err.message : "Erro ao consultar status" },
+          502
+        );
+      }
     }
 
     if (url.pathname === "/ice-config/report-failure" && request.method === "POST") {
