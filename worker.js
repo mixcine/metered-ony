@@ -3,10 +3,11 @@ import { DurableObject } from "cloudflare:workers";
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type"
+  "Access-Control-Allow-Headers": "Content-Type, X-Room-Code"
 };
 
 const DEFAULT_PASTE_ID = "DvqI7epF";
+const DEFAULT_ROOM_IDLE_MS = 5 * 60 * 1000; // 5 minutos
 
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -16,6 +17,11 @@ function jsonResponse(data, status = 200) {
       ...CORS_HEADERS
     }
   });
+}
+
+function getIdleMs(env) {
+  const parsed = Number(env?.ROOM_IDLE_MS);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_ROOM_IDLE_MS;
 }
 
 // ==========================================
@@ -28,25 +34,49 @@ export class LobbyManager extends DurableObject {
     this.env = env;
   }
 
+  async pruneExpiredRooms(now = Date.now()) {
+    const idleMs = getIdleMs(this.env);
+    let rooms = (await this.ctx.storage.get("rooms")) || {};
+    let changed = false;
+    let nextExpiry = null;
+
+    for (const [code, room] of Object.entries(rooms)) {
+      const updatedAt = Number(room.updatedAt) || Number(room.createdAt) || 0;
+      const expiresAt = updatedAt + idleMs;
+
+      if (now >= expiresAt || (Number(room.players) || 0) <= 0) {
+        delete rooms[code];
+        changed = true;
+      } else if (nextExpiry === null || expiresAt < nextExpiry) {
+        nextExpiry = expiresAt;
+      }
+    }
+
+    if (changed) {
+      await this.ctx.storage.put("rooms", rooms);
+    }
+
+    if (nextExpiry !== null) {
+      await this.ctx.storage.setAlarm(nextExpiry);
+    } else {
+      await this.ctx.storage.deleteAlarm();
+    }
+
+    return rooms;
+  }
+
+  async alarm() {
+    await this.pruneExpiredRooms(Date.now());
+  }
+
   async fetch(request) {
     if (request.method === "OPTIONS") {
       return new Response(null, { headers: CORS_HEADERS });
     }
 
     const url = new URL(request.url);
-    let rooms = (await this.ctx.storage.get("rooms")) || {};
-
     const now = Date.now();
-    let changed = false;
-    for (const [code, room] of Object.entries(rooms)) {
-      if (now - room.updatedAt > 30 * 60 * 1000) {
-        delete rooms[code];
-        changed = true;
-      }
-    }
-    if (changed) {
-      await this.ctx.storage.put("rooms", rooms);
-    }
+    let rooms = await this.pruneExpiredRooms(now);
 
     if (url.pathname === "/rooms/create" && request.method === "POST") {
       let body = {};
@@ -66,12 +96,13 @@ export class LobbyManager extends DurableObject {
       };
 
       await this.ctx.storage.put("rooms", rooms);
+      await this.ctx.storage.setAlarm(now + getIdleMs(this.env));
       return jsonResponse({ ok: true, room: rooms[code] });
     }
 
     if (url.pathname === "/rooms/list" && request.method === "GET") {
       const region = (url.searchParams.get("region") || "").toUpperCase();
-      let list = Object.values(rooms);
+      let list = Object.values(rooms).filter((r) => (Number(r.players) || 0) > 0);
       if (region) {
         list = list.filter((r) => r.region === region);
       }
@@ -98,8 +129,56 @@ export class LobbyManager extends DurableObject {
       room.players += 1;
       room.updatedAt = now;
       await this.ctx.storage.put("rooms", rooms);
+      await this.ctx.storage.setAlarm(now + getIdleMs(this.env));
 
       return jsonResponse({ ok: true, room });
+    }
+
+    if (url.pathname === "/rooms/leave" && request.method === "POST") {
+      let body = {};
+      try {
+        body = await request.json();
+      } catch {}
+
+      const code = (body.code || "").toUpperCase();
+      const room = rooms[code];
+
+      if (!room) {
+        return jsonResponse({ ok: true, removed: false, code });
+      }
+
+      room.players = Math.max(0, (Number(room.players) || 1) - 1);
+      room.updatedAt = now;
+
+      if (room.players <= 0) {
+        delete rooms[code];
+        await this.ctx.storage.put("rooms", rooms);
+        await this.pruneExpiredRooms(now);
+        return jsonResponse({ ok: true, removed: true, code });
+      }
+
+      await this.ctx.storage.put("rooms", rooms);
+      await this.ctx.storage.setAlarm(now + getIdleMs(this.env));
+      return jsonResponse({ ok: true, removed: false, room });
+    }
+
+    if (url.pathname === "/rooms/cleanup" && request.method === "POST") {
+      let body = {};
+      try {
+        body = await request.json();
+      } catch {}
+
+      const code = (body.code || "").toUpperCase();
+      let removed = false;
+
+      if (code && rooms[code]) {
+        delete rooms[code];
+        removed = true;
+        await this.ctx.storage.put("rooms", rooms);
+        await this.pruneExpiredRooms(now);
+      }
+
+      return jsonResponse({ ok: true, removed, code });
     }
 
     if (url.pathname === "/matchmaking/find" && request.method === "POST") {
@@ -117,6 +196,7 @@ export class LobbyManager extends DurableObject {
         available.players += 1;
         available.updatedAt = now;
         await this.ctx.storage.put("rooms", rooms);
+        await this.ctx.storage.setAlarm(now + getIdleMs(this.env));
         return jsonResponse({ ok: true, matched: true, room: available });
       }
 
@@ -132,6 +212,7 @@ export class LobbyManager extends DurableObject {
       };
 
       await this.ctx.storage.put("rooms", rooms);
+      await this.ctx.storage.setAlarm(now + getIdleMs(this.env));
       return jsonResponse({ ok: true, matched: false, room: rooms[code] });
     }
 
@@ -149,8 +230,41 @@ export class GameRoom extends DurableObject {
     this.env = env;
   }
 
+  async destroyEmptyRoom() {
+    if (this.ctx.getWebSockets().length > 0) {
+      return;
+    }
+
+    const roomCode = await this.ctx.storage.get("roomCode");
+    await this.ctx.storage.deleteAll();
+
+    if (roomCode) {
+      try {
+        const lobbyId = this.env.LOBBY_MANAGER.idFromName("GLOBAL-LOBBY");
+        const lobby = this.env.LOBBY_MANAGER.get(lobbyId);
+        await lobby.fetch("https://internal/rooms/cleanup", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: roomCode })
+        });
+      } catch {}
+    }
+  }
+
+  async alarm() {
+    await this.destroyEmptyRoom();
+  }
+
   async fetch(request) {
+    const headerCode = (request.headers.get("X-Room-Code") || "").toUpperCase();
+    if (headerCode) {
+      await this.ctx.storage.put("roomCode", headerCode);
+    }
+
     if (request.headers.get("Upgrade") !== "websocket") {
+      if (this.ctx.getWebSockets().length === 0) {
+        await this.destroyEmptyRoom();
+      }
       return new Response("GameRoom online!");
     }
 
@@ -160,6 +274,7 @@ export class GameRoom extends DurableObject {
     const playerId = crypto.randomUUID();
 
     this.ctx.acceptWebSocket(server, [playerId]);
+    await this.ctx.storage.deleteAlarm();
 
     server.send(JSON.stringify({
       type: "welcome",
@@ -264,22 +379,30 @@ export class GameRoom extends DurableObject {
     }
   }
 
-  webSocketClose(socket) {
+  async webSocketClose(socket) {
     const tags = this.ctx.getTags(socket);
     const playerId = tags[0];
-    if (!playerId) return;
+    if (playerId) {
+      this.broadcast({ type: "playerLeft", id: playerId }, socket);
+      this.broadcast({ type: "voice-leave", from: playerId }, socket);
+    }
 
-    this.broadcast({ type: "playerLeft", id: playerId }, socket);
-    this.broadcast({ type: "voice-leave", from: playerId }, socket);
+    if (this.ctx.getWebSockets().length === 0) {
+      await this.ctx.storage.setAlarm(Date.now() + 5000);
+    }
   }
 
-  webSocketError(socket) {
+  async webSocketError(socket) {
     const tags = this.ctx.getTags(socket);
     const playerId = tags[0];
-    if (!playerId) return;
+    if (playerId) {
+      this.broadcast({ type: "playerLeft", id: playerId }, socket);
+      this.broadcast({ type: "voice-leave", from: playerId }, socket);
+    }
 
-    this.broadcast({ type: "playerLeft", id: playerId }, socket);
-    this.broadcast({ type: "voice-leave", from: playerId }, socket);
+    if (this.ctx.getWebSockets().length === 0) {
+      await this.ctx.storage.setAlarm(Date.now() + 5000);
+    }
   }
 
   broadcast(data, exceptSocket = null) {
@@ -416,7 +539,13 @@ export default {
       const roomCode = (url.searchParams.get("room") || "GAME-ROOM-001").toUpperCase();
       const id = env.GAME_ROOM.idFromName(roomCode);
       const room = env.GAME_ROOM.get(id);
-      return room.fetch(request);
+
+      const forwardedRequest = new Request(request, {
+        headers: new Headers(request.headers)
+      });
+      forwardedRequest.headers.set("X-Room-Code", roomCode);
+
+      return room.fetch(forwardedRequest);
     }
 
     return jsonResponse({
@@ -426,6 +555,7 @@ export default {
         "POST /rooms/create",
         "GET /rooms/list?region=BR",
         "POST /rooms/join",
+        "POST /rooms/leave",
         "POST /matchmaking/find",
         "GET /game?room=CODIGO",
         "GET /ice-config",
