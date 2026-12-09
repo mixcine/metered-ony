@@ -9,7 +9,8 @@
     "METERED_CACHE_SECONDS": "300",
     "PASTEFY_PASTE_ID": "fKPMN7uS",
     "TURN_QUOTA_MB": "480",
-    "TURN_RESET_DAYS": "30"
+    "TURN_RESET_DAYS": "30",
+    "ROOM_IDLE_MS": "300000"
   },
   "durable_objects": {
     "bindings": [
